@@ -1,0 +1,5 @@
+# Exclude fuzz-only adapters (compiled only with `--cfg fuzzing`) and test modules.
+exclude_globs = [
+    "src/**/fuzzing.rs",
+    "tests/**",
+]

@@ -210,6 +210,78 @@ impl MutationSender {
             .map_err(MutationError::from)
     }
 
+    /// Admit a transactional write closure directly to the sole writer.
+    ///
+    /// With the default `macros` feature enabled, prefer `#[sole_writer::write(conn, now)]`
+    /// on your async methods, or implement [`WriteCommand`] on a typed domain `Mutation` enum
+    /// for large multi-module domains.
+    pub async fn write<T, E, F>(&self, apply: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<WriteError> + Send + 'static,
+        F: for<'c> FnOnce(
+                &'c mut sqlx::SqliteConnection,
+                OffsetDateTime,
+            ) -> BoxFuture<'c, Result<T, E>>
+            + Send
+            + 'static,
+    {
+        enum ClosureError<E> {
+            Domain(E),
+            Write(WriteError),
+        }
+
+        impl<E> From<sqlx::Error> for ClosureError<E> {
+            fn from(error: sqlx::Error) -> Self {
+                Self::Write(WriteError::Database(error))
+            }
+        }
+
+        impl<E> From<WriteError> for ClosureError<E> {
+            fn from(error: WriteError) -> Self {
+                Self::Write(error)
+            }
+        }
+
+        struct ClosureCommand<F, T, E> {
+            apply: F,
+            respond_to: oneshot::Sender<Result<T, ClosureError<E>>>,
+        }
+
+        impl<F, T, E> WriteCommand for ClosureCommand<F, T, E>
+        where
+            T: Send + 'static,
+            E: From<WriteError> + Send + 'static,
+            F: for<'c> FnOnce(
+                    &'c mut sqlx::SqliteConnection,
+                    OffsetDateTime,
+                ) -> BoxFuture<'c, Result<T, E>>
+                + Send
+                + 'static,
+        {
+            fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
+                Box::pin(async move {
+                    let Self { apply, respond_to } = *self;
+                    let now = cx.now();
+                    crate::transact(cx, respond_to, async move |conn| {
+                        apply(conn, now).await.map_err(ClosureError::Domain)
+                    })
+                    .await
+                })
+            }
+        }
+
+        self.send(
+            |respond_to| ClosureCommand { apply, respond_to },
+            ClosureError::Write(WriteError::OutcomeUnknown),
+        )
+        .await
+        .map_err(|err| match err {
+            ClosureError::Domain(domain) => domain,
+            ClosureError::Write(write) => E::from(write),
+        })
+    }
+
     /// Queue a command without waiting for capacity: a full or closed queue
     /// rejects it immediately.
     pub(crate) fn admit(

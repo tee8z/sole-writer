@@ -1,7 +1,7 @@
 //! The queue, journal and receipt machinery, over this kernel's own test command set. The
 //! application's command set, its wire format and the domain changes it applies are tested in
 //! `tests/internal/durable/`.
-use super::{store::rfc3339, *};
+use super::*;
 use crate::{Database, NoopObserver, OpenOptions, Writer};
 use time::OffsetDateTime;
 use tokio::time::{timeout, Duration};
@@ -98,8 +98,28 @@ async fn rollback_refuses_a_journal_path_it_cannot_inspect() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("state.db");
     assert!(ensure_rollback_safe(&path).await.is_ok());
-    // A non-directory parent produces an inspection error without depending on user permissions.
+    assert_eq!(
+        journal_path(&path, TEST_QUEUE).unwrap(),
+        super::directory(&path)
+            .unwrap()
+            .join(format!("{TEST_QUEUE}.wal"))
+    );
+
+    // An empty `.wal` alongside non-empty non-`.wal` metadata files is safe to roll back.
     let queues = super::directory(&path).unwrap();
+    std::fs::create_dir_all(&queues).unwrap();
+    let wal = journal_path(&path, TEST_QUEUE).unwrap();
+    let lock = queues.join(format!("{TEST_QUEUE}.lock"));
+    std::fs::write(&wal, b"").unwrap();
+    std::fs::write(&lock, b"non-empty lock metadata").unwrap();
+    assert!(ensure_rollback_safe(&path).await.is_ok());
+
+    // Any non-empty `.wal` blocks rollback until drained.
+    std::fs::write(&wal, b"pending bytes").unwrap();
+    assert!(ensure_rollback_safe(&path).await.is_err());
+    std::fs::remove_dir_all(&queues).unwrap();
+
+    // A non-directory parent produces an inspection error without depending on user permissions.
     std::fs::write(&queues, b"preserve this unexpected file").unwrap();
     assert!(ensure_rollback_safe(&path).await.is_err());
     assert_eq!(
@@ -327,7 +347,7 @@ async fn a_durable_receipt_is_stamped_with_the_writers_clock() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(completed, rfc3339(at));
+    assert_eq!(completed, "2030-01-07T09:00:00Z");
     pool.close().await;
 }
 
@@ -968,4 +988,213 @@ async fn a_corrupt_receipt_stops_the_appender() {
     );
     assert!(response.await.is_err());
     pool.close().await;
+}
+
+#[tokio::test]
+async fn durable_database_exposes_try_durable_handle() {
+    let (_directory, _path, database, writer) = setup().await;
+    assert!(database.mutations().try_durable().is_some());
+    close(writer).await;
+}
+
+#[tokio::test]
+async fn appender_deduplicates_matching_and_rejects_conflicting_resubmissions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.db");
+    init_receipts_db(&path).await;
+    let pool = seed_pool(&path).await;
+    let (producer, appender, queue, mut receive) = open_appender(&path, pool.clone()).await;
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(appender.run(stop.clone()));
+    let id = Uuid::new_v4();
+
+    // First direct submission to the appender queues cleanly.
+    let first_rx = hand_to_appender(&producer, &queue, id).await;
+    let first = timeout(Duration::from_secs(10), first_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.state, State::Queued);
+    let _admitted = receive.recv().await.unwrap();
+
+    // Re-submitting the identical payload directly to the appender returns the queued receipt.
+    let retry_rx = hand_to_appender(&producer, &queue, id).await;
+    let retry = timeout(Duration::from_secs(10), retry_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry, first);
+
+    // Re-submitting a different payload for the same ID directly to the appender fails with Conflict.
+    let (respond_to, response) = oneshot::channel();
+    producer
+        .inbox
+        .send(Message::Submit {
+            id,
+            payload: payload("different payload under same id"),
+            permit: queue.clone().try_reserve_owned().unwrap(),
+            respond_to,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(10), response)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(SubmitError::Conflict)
+    ));
+
+    stop.cancel();
+    timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn writer_stops_when_durable_appender_dies_while_admission_is_open() {
+    let (_directory, path, database, writer) = setup().await;
+    let (running, release) = database.mutations().hold();
+    timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Queue a valid durable operation behind the hold.
+    let valid = Uuid::new_v4();
+    database
+        .mutations()
+        .durable()
+        .submit(valid, payload("queued before appender dies"))
+        .await
+        .unwrap();
+
+    // Trigger the appender to exit on a corrupt receipt while admission is still open.
+    let bad = Uuid::new_v4();
+    let pool = seed_pool(&path).await;
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO write_operation_receipts(operation_id,queue,payload_hash,state,completed_at) VALUES(?,?,zeroblob(32),'garbled','2026-01-01T00:00:00Z')")
+        .bind(bad.to_string())
+        .bind(TEST_QUEUE)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    pool.close().await;
+
+    let (respond_to, response) = oneshot::channel();
+    database
+        .mutations()
+        .durable()
+        .inbox
+        .try_send(Message::Submit {
+            id: bad,
+            payload: payload("triggers corrupt receipt"),
+            permit: database
+                .mutations()
+                .queue_for_test()
+                .clone()
+                .try_reserve_owned()
+                .unwrap(),
+            respond_to,
+        })
+        .unwrap();
+    // Wait until the appender exits and drops the reply channel.
+    assert!(timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap()
+        .is_err());
+
+    // Release the hold: the writer commits `valid`, tries to notify the dead appender while
+    // admission is still open, and must fail closed instead of continuing to accept writes.
+    release.send(()).unwrap();
+    let probe = timeout(
+        Duration::from_secs(10),
+        database.mutations().execute(vec!["SELECT 1"], None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        probe.is_err(),
+        "writer kept serving writes after durable appender died: {probe:?}"
+    );
+    let error = timeout(
+        Duration::from_secs(10),
+        writer.run(CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("durable append owner stopped"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn backoff_bounds_growth_cap_zero_base_and_attempt_limit() {
+    // Zero max_attempts cannot retry.
+    let empty = Backoff::new(Duration::from_millis(10), Duration::from_millis(100), 0);
+    assert!(!empty.can_retry());
+
+    // Zero base returns Duration::ZERO without panicking on empty range.
+    let mut zero = Backoff::new(Duration::ZERO, Duration::from_millis(100), 2);
+    assert!(zero.can_retry());
+    assert_eq!(zero.next_delay(), Duration::ZERO);
+    assert!(zero.can_retry());
+    assert_eq!(zero.next_delay(), Duration::ZERO);
+    assert!(!zero.can_retry());
+
+    // Attempt 0 is bounded by base (10ms); attempt 1 doubles ceiling (20ms); attempt 2+ clamps at cap (25ms).
+    let base = Duration::from_millis(10);
+    let cap = Duration::from_millis(25);
+    let mut saw_nonzero_attempt0 = false;
+    let mut saw_above_base_attempt1 = false;
+    let mut saw_above_double_attempt2 = false;
+    for _ in 0..128 {
+        let mut backoff = Backoff::new(base, cap, 3);
+        assert!(backoff.can_retry());
+        let d0 = backoff.next_delay();
+        assert!(d0 < base, "attempt 0 delay {d0:?} exceeded base {base:?}");
+        if !d0.is_zero() {
+            saw_nonzero_attempt0 = true;
+        }
+
+        assert!(backoff.can_retry());
+        let d1 = backoff.next_delay();
+        assert!(
+            d1 < base * 2,
+            "attempt 1 delay {d1:?} exceeded doubled base {:?}",
+            base * 2
+        );
+        if d1 >= base {
+            saw_above_base_attempt1 = true;
+        }
+
+        assert!(backoff.can_retry());
+        let d2 = backoff.next_delay();
+        assert!(d2 < cap, "attempt 2 delay {d2:?} exceeded cap {cap:?}");
+        if d2 >= base * 2 {
+            saw_above_double_attempt2 = true;
+        }
+        assert!(!backoff.can_retry());
+    }
+    assert!(saw_nonzero_attempt0, "expected jittered non-zero delay");
+    assert!(
+        saw_above_base_attempt1,
+        "expected exponential ceiling growth on attempt 1"
+    );
+    assert!(
+        saw_above_double_attempt2,
+        "expected ceiling growth up to cap on attempt 2"
+    );
 }

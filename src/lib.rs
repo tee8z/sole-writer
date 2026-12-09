@@ -36,6 +36,8 @@ pub mod durable;
 mod store;
 mod writer;
 
+#[cfg(feature = "macros")]
+pub use sole_writer_macros::write;
 pub use store::{Applied, WriteCommand};
 pub use writer::{transact, Writer, WriterContext};
 
@@ -184,17 +186,32 @@ pub struct ReadOnlyDatabase {
     ready: Arc<AtomicBool>,
 }
 
+/// Queue, admission, or storage failures returned by the sole writer.
+///
+/// The key operational distinction is between [`WriteError::Unavailable`] (nothing ran;
+/// safe to retry) and [`WriteError::OutcomeUnknown`] (the command was admitted and still
+/// runs to completion on the writer, but the caller stopped waiting before a reply arrived).
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    /// Rejected before admission (queue full or shutting down). Nothing
-    /// ran. Safe to retry.
+    /// Rejected *before* admission because the write queue is full or shutdown has begun.
+    ///
+    /// Nothing ran and no database state changed. Safe to retry immediately (or map to
+    /// HTTP `503` / `429` with `Retry-After`).
     #[error("write queue unavailable")]
     Unavailable,
-    /// Admitted, but the reply was lost or its queue wait exceeded the queue-wait limit.
-    /// It may or may not have committed.
+    /// The write *was* admitted to the queue and will still run to completion on the sole
+    /// writer, but the caller stopped waiting before a reply arrived — either because its
+    /// queue wait exceeded [`OpenOptions::queue_wait`] (default 2s) or the reply channel
+    /// closed.
+    ///
+    /// This does **not** mean data was lost or corrupted; it means the caller does not know
+    /// yet whether the transaction committed. Inspect state or retry with an idempotent key
+    /// (or enable the `durable` feature for persisted operation receipts) rather than blindly
+    /// repeating a non-idempotent write.
     #[error("write outcome unknown")]
     OutcomeUnknown,
-    /// The transaction itself failed, and rolled back.
+    /// SQLite returned an error; the transaction rolled back cleanly and the writer kept
+    /// running for subsequent commands.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     /// The command broke an invariant its caller must uphold, so it wrote nothing. Like a
@@ -434,6 +451,24 @@ impl Database {
     /// The admission end of the write queue, for domain stores' typed commands.
     pub fn mutations(&self) -> &MutationSender {
         &self.mutations
+    }
+
+    /// Admit a transactional write closure directly to the sole writer.
+    ///
+    /// With the default `macros` feature enabled, prefer `#[sole_writer::write(conn, now)]`
+    /// on your async methods to avoid spelling `Box::pin(async move { ... })`.
+    pub async fn write<T, E, F>(&self, apply: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<WriteError> + Send + 'static,
+        F: for<'c> FnOnce(
+                &'c mut SqliteConnection,
+                time::OffsetDateTime,
+            ) -> futures::future::BoxFuture<'c, Result<T, E>>
+            + Send
+            + 'static,
+    {
+        self.mutations.write(apply).await
     }
 
     /// Readiness ping on the readiness connection, which no request shares.

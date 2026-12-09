@@ -1,0 +1,24 @@
+[package]
+name = "sole-writer-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sole-writer = { path = "..", features = ["durable"] }
+time = "0.3"
+uuid = "1"
+
+[[bin]]
+name = "durable_journal"
+path = "fuzz_targets/durable_journal.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

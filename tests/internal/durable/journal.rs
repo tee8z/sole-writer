@@ -343,8 +343,15 @@ async fn disk_quota_bounds_growth_and_compaction_restores_admission_without_losi
     let (mut journal, _) = open_journal(&path).unwrap();
     let payload = vec![42; MAX_PAYLOAD];
     let mut ids = Vec::new();
+    // Assert the independent 8 MiB contract, rather than sharing the implementation's limit.
+    let expected_limit = 8_388_608;
+    let max_records = expected_limit / (HEADER + MAX_PAYLOAD);
     assert!(!journal.has_room(MAX_PAYLOAD + 1).unwrap());
     while journal.has_room(payload.len()).unwrap() {
+        assert!(
+            ids.len() < max_records,
+            "journal exceeded 8 MiB quota without reporting full"
+        );
         let entry = journal
             .append(Uuid::new_v4(), payload.clone())
             .await
@@ -353,8 +360,6 @@ async fn disk_quota_bounds_growth_and_compaction_restores_admission_without_losi
     }
     let wal = journal.path.clone();
     let full_length = fs::metadata(&wal).unwrap().len() as usize;
-    // Assert the independent 8 MiB contract, rather than sharing the implementation's limit.
-    let expected_limit = 8_388_608;
     assert!(full_length <= expected_limit);
     assert!(expected_limit - full_length < HEADER + MAX_PAYLOAD);
     assert!(journal
@@ -422,4 +427,68 @@ fn queue_symlinks_cannot_redirect_scanning_or_truncation_into_another_file() {
         std::fs::read(&protected).unwrap(),
         b"do not truncate this file"
     );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn proptest_journal_round_trip_truncation_and_bit_flip(
+        records in proptest::collection::vec(
+            (
+                1u128..=u128::MAX,
+                1u64..100,
+                // Safe UTC range around Unix epoch +/- 500 years in microseconds.
+                -15_000_000_000_000_000i64..15_000_000_000_000_000i64,
+                proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+            ),
+            1..6,
+        ),
+        cut_seed in proptest::prelude::any::<usize>(),
+        flip_seed in proptest::prelude::any::<usize>(),
+    ) {
+        let mut seq = 0u64;
+        let mut entries = Vec::with_capacity(records.len());
+        let mut bytes = Vec::new();
+        let mut ends = Vec::with_capacity(records.len());
+        for (raw_id, delta, written_at_micros, payload) in records {
+            seq += delta;
+            let entry = Entry {
+                id: Uuid::from_u128(raw_id),
+                sequence: seq,
+                written_at_micros,
+                payload,
+            };
+            bytes.extend(encode(&entry));
+            ends.push(bytes.len());
+            entries.push(entry);
+        }
+
+        // Full round-trip preserves every field in sequence order.
+        let (decoded, valid) = decode(&bytes).unwrap();
+        proptest::prop_assert_eq!(valid, bytes.len());
+        proptest::prop_assert_eq!(decoded.len(), entries.len());
+        for (got, want) in decoded.iter().zip(entries.iter()) {
+            proptest::prop_assert_eq!(got.id, want.id);
+            proptest::prop_assert_eq!(got.sequence, want.sequence);
+            proptest::prop_assert_eq!(got.written_at_micros, want.written_at_micros);
+            proptest::prop_assert_eq!(&got.payload, &want.payload);
+        }
+
+        // Truncation at any byte offset replays only the complete prefix without error.
+        let cut = cut_seed % (bytes.len() + 1);
+        let (prefix, consumed) = decode(&bytes[..cut]).unwrap();
+        let expected_count = ends.iter().take_while(|&&end| end <= cut).count();
+        proptest::prop_assert_eq!(prefix.len(), expected_count);
+        proptest::prop_assert_eq!(
+            consumed,
+            expected_count.checked_sub(1).map_or(0, |i| ends[i])
+        );
+
+        // Flipping any single bit anywhere in a valid journal fails decoding closed.
+        let mut corrupt = bytes;
+        let bit_index = flip_seed % (corrupt.len() * 8);
+        corrupt[bit_index / 8] ^= 1 << (bit_index % 8);
+        proptest::prop_assert!(decode(&corrupt).is_err());
+    }
 }
