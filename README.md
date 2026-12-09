@@ -1,30 +1,31 @@
 # sole-writer
 
-A hardened SQLite sole-writer kernel for Rust (`sqlx` + `tokio`):
+[![crates.io](https://img.shields.io/crates/v/sole-writer.svg)](https://crates.io/crates/sole-writer)
+[![docs.rs](https://docs.rs/sole-writer/badge.svg)](https://docs.rs/sole-writer)
+[![CI](https://github.com/tee8z/sole-writer/actions/workflows/ci.yml/badge.svg)](https://github.com/tee8z/sole-writer/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/sole-writer.svg)](#license)
 
-- **One writer task** owns the single writable SQLite WAL connection (`synchronous = FULL`), applying typed `WriteCommand`s one at a time in admission order inside transactions managed by `transact`.
-- **Bounded admission** rejects writes immediately (`WriteError::Unavailable`) when the queue is full or shutting down, and bounds caller queue wait (`WriteError::OutcomeUnknown`) without cancelling already-admitted writes.
-- **Enforced read-only pool** (`read_only(true)` + `PRAGMA query_only = ON`) plus a dedicated 1-connection health pool so saturated readers never block readiness probes.
-- **Clean WAL / Litestream shutdown ordering**: closes admission, drains all admitted writes, closes read pools first, and closes the writable connection last so SQLite checkpoints cleanly.
-- **`ReadOnlyDatabase`** handle for strictly read-only services sharing the same enforced read pool and dedicated health connection.
-- **Opt-in `durable` feature** (`features = ["durable"]`): file-backed append-only command journal (`O_NOFOLLOW`, `0o600`/`0o700` permissions, SHA-256 header and payload checksums, idempotent replay via `write_operation_receipts`).
-- **Opt-in `test-support` feature** (dev-dependency only): deterministic write-fault injection (`hold`, `fill_queue`, `fail_commit_after`, `execute`, `WriterClock::pin`, `Writer::abort_for_test`).
+Safe, predictable SQLite writes for async Rust (`sqlx` + `tokio`).
 
-## Installation
+SQLite only allows one writer at a time. Instead of letting concurrent tasks fight over `SQLITE_BUSY` locks, `sole-writer` routes all writes through a single bounded writer task while reads run concurrently on an enforced read-only pool.
+
+- **Single writer + bounded backpressure** — writes run in FIFO order on one WAL connection (`synchronous = FULL`), rejecting cleanly (`WriteError::Unavailable`) when full or shutting down.
+- **Zero-boilerplate `#[sole_writer::write]` macro** — keep all SQL in plain `sqlx` store functions and wire them into your DB facade with one attribute.
+- **Enforced read-only pool & isolated health checks** — readers run with `query_only = ON`, and a dedicated health connection answers readiness probes even while the read pool is saturated.
+- **Clean WAL / Litestream shutdown** — drains admitted writes and closes readers before the writer so SQLite checkpoints cleanly on exit.
+- **Opt-in extras** — `ReadOnlyDatabase` for read-only services, `durable` for a crash-safe command journal, and `test-support` for deterministic write-fault injection.
+
+## Quick start
+
+```bash
+cargo add sole-writer
+```
+
+Or add it directly to `Cargo.toml` (see [Feature flags](#feature-flags) for `durable`, `test-support`, or `default-features = false`):
 
 ```toml
 [dependencies]
 sole-writer = "0.2"
-
-# Optional: file-backed durable command journal + persisted receipts
-# sole-writer = { version = "0.2", features = ["durable"] }
-
-# Optional: omit the #[sole_writer::write] proc-macro crate
-# sole-writer = { version = "0.2", default-features = false }
-
-[dev-dependencies]
-# Optional: deterministic write-fault injection seams for integration tests
-sole-writer = { version = "0.2", features = ["test-support"] }
 ```
 
 ## Recommended layout: separate SQL (`store.rs`) from writer wiring (`db.rs`)
