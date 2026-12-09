@@ -26,7 +26,6 @@ mod backoff;
 mod journal;
 mod store;
 
-pub use journal::JournalFormat;
 pub use store::RECEIPTS_TABLE_SQL;
 
 use backoff::Backoff;
@@ -104,13 +103,6 @@ pub trait Commands: Send + Sync + 'static {
     /// accepts. The kernel decodes a submission before journaling it, every record of a
     /// journal before replaying it, and each entry once per writer turn.
     fn decode(&self, payload: &[u8]) -> Result<Box<dyn Operation>>;
-
-    /// Binary framing headers for this command set's journal files. Defaults to
-    /// [`JournalFormat::DEFAULT`] (`SOLEWQ02` / legacy `SOLEWQ01`); override to retain
-    /// compatibility with pre-existing journal files using a custom magic header.
-    fn journal_format(&self) -> JournalFormat {
-        JournalFormat::default()
-    }
 }
 
 /// One decoded journaled operation. The writer retries an attempt that rolled back, so applying
@@ -139,8 +131,8 @@ pub enum Outcome {
 pub(crate) struct Entry {
     pub(super) id: Uuid,
     sequence: u64,
-    // Older journal records have no timestamp. Sequence, not wall time, determines replay order.
-    written_at_micros: Option<i64>,
+    // Sequence, not wall time, determines replay order.
+    written_at_micros: i64,
     payload: Vec<u8>,
 }
 
@@ -387,9 +379,8 @@ pub(crate) async fn open(
 ) -> Result<(Producer, Appender, Vec<Admitted>)> {
     let path = path.to_owned();
     let name = commands.queue();
-    let format = commands.journal_format();
     let (mut journal, entries) =
-        tokio::task::spawn_blocking(move || journal::Journal::open(&path, name, format)).await??;
+        tokio::task::spawn_blocking(move || journal::Journal::open(&path, name)).await??;
     let mut pending = Vec::new();
     let mut ids = HashMap::new();
     for entry in entries {

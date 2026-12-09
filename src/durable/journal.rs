@@ -15,38 +15,8 @@ use uuid::Uuid;
 
 use super::{Entry, MAX_PAYLOAD};
 
-/// Eight-byte magic headers identifying a durable journal's binary framing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalFormat {
-    /// Current version 2 magic (108-byte header including microsecond write timestamp).
-    pub magic: [u8; 8],
-    /// Optional legacy version 1 magic (100-byte header without timestamp) accepted during replay.
-    pub legacy_magic: Option<[u8; 8]>,
-}
-
-impl JournalFormat {
-    /// Default binary framing for `sole-writer` journals (`SOLEWQ02` / legacy `SOLEWQ01`).
-    pub const DEFAULT: Self = Self {
-        magic: *b"SOLEWQ02",
-        legacy_magic: Some(*b"SOLEWQ01"),
-    };
-
-    pub const fn new(magic: [u8; 8], legacy_magic: Option<[u8; 8]>) -> Self {
-        Self {
-            magic,
-            legacy_magic,
-        }
-    }
-}
-
-impl Default for JournalFormat {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
+const MAGIC: &[u8; 8] = b"SOLEWQ01";
 const HEADER: usize = 108;
-const LEGACY_HEADER: usize = 100;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Journal {
@@ -62,7 +32,6 @@ pub(super) struct Journal {
 struct FileState {
     /// The queue this journal belongs to, which names its files. The command set supplies it.
     queue: &'static str,
-    format: JournalFormat,
     directory: PathBuf,
     path: PathBuf,
     _lock: File,
@@ -118,11 +87,7 @@ impl Journal {
         Ok(payload_bytes <= MAX_PAYLOAD && state.length + HEADER + payload_bytes <= MAX_BYTES)
     }
 
-    pub(super) fn open(
-        database: &Path,
-        queue: &'static str,
-        format: JournalFormat,
-    ) -> Result<(Self, Vec<Entry>)> {
+    pub(super) fn open(database: &Path, queue: &'static str) -> Result<(Self, Vec<Entry>)> {
         let directory = prepare_directory(database)?;
         let lock = options()
             .create(true)
@@ -140,7 +105,7 @@ impl Journal {
         );
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let (entries, length) = decode(&bytes, format)?;
+        let (entries, length) = decode(&bytes)?;
         file.set_len(length as u64)?;
         file.sync_all()?;
         File::open(&directory)?.sync_all()?;
@@ -150,7 +115,6 @@ impl Journal {
         let file = options().append(true).open(&path)?;
         let state = FileState {
             queue,
-            format,
             directory: directory.clone(),
             path: path.clone(),
             _lock: lock,
@@ -205,14 +169,12 @@ impl FileState {
             id,
             sequence,
             // Assign this inside the append owner's lock, immediately before writing the record.
-            written_at_micros: Some(
-                (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000)
-                    .try_into()
-                    .context("journal timestamp out of range")?,
-            ),
+            written_at_micros: (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000)
+                .try_into()
+                .context("journal timestamp out of range")?,
             payload,
         };
-        let bytes = encode(&entry, self.format);
+        let bytes = encode(&entry);
         ensure!(
             self.length + bytes.len() <= MAX_BYTES,
             "durable queue disk limit reached"
@@ -230,7 +192,7 @@ impl FileState {
         private(&file)?;
         let mut length = 0;
         for entry in entries {
-            let bytes = encode(entry, self.format);
+            let bytes = encode(entry);
             length += bytes.len();
             file.write_all(&bytes)?;
         }
@@ -243,51 +205,29 @@ impl FileState {
     }
 }
 
-fn encode(entry: &Entry, format: JournalFormat) -> Vec<u8> {
+fn encode(entry: &Entry) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER + entry.payload.len());
-    let magic = match (entry.written_at_micros, format.legacy_magic) {
-        (Some(_), _) => format.magic,
-        (None, Some(legacy)) => legacy,
-        (None, None) => format.magic,
-    };
-    bytes.extend_from_slice(&magic);
+    bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&entry.sequence.to_le_bytes());
     bytes.extend_from_slice(&(entry.payload.len() as u32).to_le_bytes());
     bytes.extend_from_slice(entry.id.as_bytes());
     bytes.extend_from_slice(&Sha256::digest(&entry.payload));
-    if let Some(written_at) = entry.written_at_micros {
-        bytes.extend_from_slice(&written_at.to_le_bytes());
-    }
+    bytes.extend_from_slice(&entry.written_at_micros.to_le_bytes());
     // Authenticate the length independently, before trusting an incomplete payload's size.
     bytes.extend_from_slice(&Sha256::digest(&bytes));
     bytes.extend_from_slice(&entry.payload);
     bytes
 }
 
-fn read_header(bytes: &[u8], format: JournalFormat) -> Result<Option<&[u8]>> {
-    let min_header = if format.legacy_magic.is_some() {
-        LEGACY_HEADER
-    } else {
-        HEADER
-    };
-    if bytes.len() < min_header {
+fn read_header(bytes: &[u8]) -> Result<Option<&[u8]>> {
+    if bytes.len() < HEADER {
         return Ok(None);
     }
-    let header_size = if bytes[..8] == format.magic {
-        HEADER
-    } else if format
-        .legacy_magic
-        .is_some_and(|legacy| bytes[..8] == legacy)
-    {
-        LEGACY_HEADER
-    } else {
+    if &bytes[..8] != MAGIC {
         bail!("unsupported queue journal format");
-    };
-    if bytes.len() < header_size {
-        return Ok(None);
     }
-    let header = &bytes[..header_size];
-    let checksum_offset = header_size - 32;
+    let header = &bytes[..HEADER];
+    let checksum_offset = HEADER - 32;
     ensure!(
         Sha256::digest(&header[..checksum_offset]).as_slice() == &header[checksum_offset..],
         "queue header checksum mismatch"
@@ -295,29 +235,23 @@ fn read_header(bytes: &[u8], format: JournalFormat) -> Result<Option<&[u8]>> {
     Ok(Some(header))
 }
 
-fn decode(bytes: &[u8], format: JournalFormat) -> Result<(Vec<Entry>, usize)> {
+fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize)> {
     let mut entries = Vec::new();
     let mut offset = 0;
     let mut previous = 0;
-    while let Some(header) = read_header(&bytes[offset..], format)? {
-        let header_size = header.len();
-        let written_at_micros = if header_size == HEADER {
-            let micros = i64::from_le_bytes(header[68..76].try_into()?);
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000)?;
-            Some(micros)
-        } else {
-            None
-        };
+    while let Some(header) = read_header(&bytes[offset..])? {
+        let written_at_micros = i64::from_le_bytes(header[68..76].try_into()?);
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(written_at_micros) * 1000)?;
         let sequence = u64::from_le_bytes(header[8..16].try_into()?);
         let length = u32::from_le_bytes(header[16..20].try_into()?) as usize;
         ensure!(
             length <= MAX_PAYLOAD && sequence > previous,
             "invalid queue record bounds or order"
         );
-        if bytes.len() - offset - header_size < length {
+        if bytes.len() - offset - HEADER < length {
             break;
         }
-        let payload = &bytes[offset + header_size..offset + header_size + length];
+        let payload = &bytes[offset + HEADER..offset + HEADER + length];
         ensure!(
             Sha256::digest(payload).as_slice() == &header[36..68],
             "queue record checksum mismatch"
@@ -331,7 +265,7 @@ fn decode(bytes: &[u8], format: JournalFormat) -> Result<(Vec<Entry>, usize)> {
             payload: payload.to_vec(),
         });
         previous = sequence;
-        offset += header_size + length;
+        offset += HEADER + length;
     }
     Ok((entries, offset))
 }

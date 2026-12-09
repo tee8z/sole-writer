@@ -44,7 +44,7 @@ async fn open_test_db(path: &std::path::Path, capacity: usize) -> Result<(Databa
 
 /// The journal takes its queue's name from the command set; these tests use the kernel's own.
 fn open_journal(database: &std::path::Path) -> anyhow::Result<(journal::Journal, Vec<Entry>)> {
-    journal::Journal::open(database, TEST_QUEUE, JournalFormat::default())
+    journal::Journal::open(database, TEST_QUEUE)
 }
 
 async fn barrier(database: &Database) {
@@ -280,7 +280,7 @@ async fn an_entry_hashes_to_the_golden_digest_its_receipt_commits() {
     let entry = Entry {
         id: Uuid::new_v4(),
         sequence: 1,
-        written_at_micros: None,
+        written_at_micros: 0,
         payload: GOLDEN_PAYLOAD.to_vec(),
     };
     assert_eq!(hex::encode(entry.hash()), GOLDEN_PAYLOAD_HASH);
@@ -353,7 +353,7 @@ async fn replay_accepts_the_committed_payload_and_refuses_a_different_payload_fo
     let entry = Entry {
         id,
         sequence: 1,
-        written_at_micros: None,
+        written_at_micros: 0,
         payload: original.clone(),
     };
     let operation = test_commands().decode(&original).unwrap();

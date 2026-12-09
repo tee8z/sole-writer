@@ -5,15 +5,7 @@ use std::io::Write;
 const QUEUE: &str = crate::durable::TEST_QUEUE;
 
 fn open_journal(database: &Path) -> anyhow::Result<(Journal, Vec<Entry>)> {
-    Journal::open(database, QUEUE, JournalFormat::default())
-}
-
-fn encode(entry: &Entry) -> Vec<u8> {
-    super::encode(entry, JournalFormat::default())
-}
-
-fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize)> {
-    super::decode(bytes, JournalFormat::default())
+    Journal::open(database, QUEUE)
 }
 
 /// Record bytes. The codec carries a payload unchanged and never reads its shape.
@@ -39,8 +31,8 @@ fn golden_payload() -> Vec<u8> {
 /// only against its own codec is not checked.
 fn golden_record() -> Vec<u8> {
     [
-        // The version 2 magic, `SOLEWQ02`, which selects the 108-byte header.
-        b"\x53\x4f\x4c\x45\x57\x51\x30\x32".as_slice(),
+        // The version 1 magic, `SOLEWQ01`, which identifies the 108-byte header.
+        b"\x53\x4f\x4c\x45\x57\x51\x30\x31".as_slice(),
         // The sequence at offset 8, little-endian u64: GOLDEN_SEQUENCE.
         b"\x07\x00\x00\x00\x00\x00\x00\x00",
         // The payload length at offset 16, little-endian u32: 24 bytes.
@@ -54,8 +46,8 @@ fn golden_record() -> Vec<u8> {
         b"\x40\x02\x1a\x98\x87\x42\x06\x00",
         // SHA-256 of the 76 header bytes above, at offset 76. It authenticates the length before
         // the decoder trusts an incomplete payload's size, so it covers no payload byte.
-        b"\x72\xd9\x09\x50\x1c\xea\xba\x14\x51\x03\x5c\xc9\xb0\x2b\xd6\xf4",
-        b"\x35\x39\x93\x62\x3d\xc5\xbb\xe4\x4c\x5c\x5d\xd6\x71\x68\xcd\x16",
+        b"\x75\x39\x3a\xdb\xbd\x8d\xde\xe2\x85\xa9\x66\xfc\x68\x37\x61\x04",
+        b"\x41\x74\x43\xab\xa4\x9a\xc6\x7c\xe5\xe9\x3a\x4b\xc8\x15\x5b\xcb",
         // The payload, from offset 108 to the end of the record.
         b"\x61\x20\x67\x6f\x6c\x64\x65\x6e\x20\x6a\x6f\x75\x72\x6e\x61\x6c",
         b"\x20\x70\x61\x79\x6c\x6f\x61\x64",
@@ -67,7 +59,7 @@ fn golden_entry() -> Entry {
     Entry {
         id: Uuid::parse_str(GOLDEN_ID).unwrap(),
         sequence: GOLDEN_SEQUENCE,
-        written_at_micros: Some(GOLDEN_WRITTEN_AT_MICROS),
+        written_at_micros: GOLDEN_WRITTEN_AT_MICROS,
         payload: golden_payload(),
     }
 }
@@ -92,7 +84,7 @@ fn the_golden_journal_record_decodes_to_the_fields_it_was_built_from() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id, Uuid::parse_str(GOLDEN_ID).unwrap());
     assert_eq!(entries[0].sequence, GOLDEN_SEQUENCE);
-    assert_eq!(entries[0].written_at_micros, Some(GOLDEN_WRITTEN_AT_MICROS));
+    assert_eq!(entries[0].written_at_micros, GOLDEN_WRITTEN_AT_MICROS);
     assert_eq!(entries[0].payload, golden_payload());
 }
 
@@ -135,7 +127,7 @@ async fn synced_records_reopen_in_order_and_a_second_owner_cannot_open_the_queue
     let second = journal.append(Uuid::new_v4(), payload()).await.unwrap();
     let after = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000;
     for entry in [&first, &second] {
-        let written_at = i128::from(entry.written_at_micros.unwrap());
+        let written_at = i128::from(entry.written_at_micros);
         assert!((before..=after).contains(&written_at));
     }
     assert_eq!(
@@ -221,12 +213,12 @@ fn unsupported_formats_and_oversized_records_fail_before_allocating_payloads() {
     let mut bytes = encode(&Entry {
         id: Uuid::new_v4(),
         sequence: 1,
-        written_at_micros: Some(1_762_000_000_123_456),
+        written_at_micros: 1_762_000_000_123_456,
         payload: payload(),
     });
     bytes[0] ^= 1;
     assert!(decode(&bytes).is_err());
-    bytes[..8].copy_from_slice(&JournalFormat::DEFAULT.magic);
+    bytes[..8].copy_from_slice(MAGIC);
     bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
     let header_hash = Sha256::digest(&bytes[..HEADER - 32]);
     bytes[HEADER - 32..HEADER].copy_from_slice(&header_hash);
@@ -234,44 +226,36 @@ fn unsupported_formats_and_oversized_records_fail_before_allocating_payloads() {
 }
 
 #[test]
-fn a_complete_empty_record_is_replayed_at_both_header_boundaries() {
-    for written_at_micros in [None, Some(1_762_000_000_123_456)] {
-        let id = Uuid::new_v4();
-        let bytes = encode(&Entry {
-            id,
-            sequence: 1,
-            written_at_micros,
-            payload: Vec::new(),
-        });
-        let (entries, valid) = decode(&bytes).unwrap();
-        assert_eq!(valid, bytes.len());
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, id);
-        assert!(entries[0].payload.is_empty());
-        assert_eq!(entries[0].written_at_micros, written_at_micros);
-    }
+fn a_complete_empty_record_is_replayed() {
+    let id = Uuid::new_v4();
+    let written_at_micros = 1_762_000_000_123_456;
+    let bytes = encode(&Entry {
+        id,
+        sequence: 1,
+        written_at_micros,
+        payload: Vec::new(),
+    });
+    let (entries, valid) = decode(&bytes).unwrap();
+    assert_eq!(valid, bytes.len());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, id);
+    assert!(entries[0].payload.is_empty());
+    assert_eq!(entries[0].written_at_micros, written_at_micros);
 }
 
 #[test]
-fn checksummed_unknown_formats_cannot_masquerade_as_legacy_records() {
-    for written_at_micros in [None, Some(1_762_000_000_123_456)] {
-        let mut bytes = encode(&Entry {
-            id: Uuid::new_v4(),
-            sequence: 1,
-            written_at_micros,
-            payload: payload(),
-        });
-        bytes[0] ^= 1;
-        let header_size = if written_at_micros.is_some() {
-            108
-        } else {
-            100
-        };
-        // A valid checksum must not make an unsupported format acceptable.
-        let checksum = Sha256::digest(&bytes[..header_size - 32]);
-        bytes[header_size - 32..header_size].copy_from_slice(&checksum);
-        assert!(decode(&bytes).is_err());
-    }
+fn checksummed_unknown_formats_are_rejected() {
+    let mut bytes = encode(&Entry {
+        id: Uuid::new_v4(),
+        sequence: 1,
+        written_at_micros: 1_762_000_000_123_456,
+        payload: payload(),
+    });
+    bytes[0] ^= 1;
+    // A valid checksum must not make an unsupported format acceptable.
+    let checksum = Sha256::digest(&bytes[..HEADER - 32]);
+    bytes[HEADER - 32..HEADER].copy_from_slice(&checksum);
+    assert!(decode(&bytes).is_err());
 }
 
 #[test]
@@ -320,7 +304,7 @@ fn sequence_preserves_order_when_utc_timestamps_match_or_move_backward() {
             encode(&Entry {
                 id: Uuid::new_v4(),
                 sequence: index as u64 + 1,
-                written_at_micros: Some(written_at),
+                written_at_micros: written_at,
                 payload: payload(),
             })
         })
@@ -337,7 +321,7 @@ fn sequence_preserves_order_when_utc_timestamps_match_or_move_backward() {
     assert_eq!(
         entries
             .iter()
-            .map(|entry| entry.written_at_micros.unwrap())
+            .map(|entry| entry.written_at_micros)
             .collect::<Vec<_>>(),
         expected
     );
@@ -349,45 +333,6 @@ fn sequence_preserves_order_when_utc_timestamps_match_or_move_backward() {
     let checksum = Sha256::digest(&corrupt[..HEADER - 32]);
     corrupt[HEADER - 32..HEADER].copy_from_slice(&checksum);
     assert!(decode(&corrupt).is_err());
-}
-
-#[tokio::test]
-async fn older_records_survive_mixed_version_replay_and_compaction_without_inventing_a_timestamp() {
-    // Fixed version 1 record, generated before the UTC timestamp field was introduced.
-    let legacy = hex::decode(concat!(
-        "534f4c45575130310100000000000000060000009d3d0660c72a4fce899d553ec647ece0",
-        "c49fea7425fa7f8699897a97c159c6690267d9003bb78c53fafa8fc15c325d84",
-        "971321f25ba83a5aa59feb1e8485b7e1db6e1aa56c938484c56a8bdf1d6cd410",
-        "6c6567616379"
-    ))
-    .unwrap();
-    for cut in 0..legacy.len() {
-        let (entries, valid) = decode(&legacy[..cut]).unwrap();
-        assert!(entries.is_empty());
-        assert_eq!(valid, 0);
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("state.db");
-    let (journal, _) = open_journal(&path).unwrap();
-    let wal = journal.path.clone();
-    drop(journal);
-    fs::write(&wal, &legacy).unwrap();
-    let (mut journal, mut entries) = open_journal(&path).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].written_at_micros, None);
-    assert_eq!(entries[0].payload, b"legacy");
-    let new = journal.append(Uuid::new_v4(), payload()).await.unwrap();
-    assert_eq!(new.sequence, 2);
-    assert!(new.written_at_micros.is_some());
-    entries.push(new.clone());
-    journal.compact(&entries).await.unwrap();
-    drop(journal);
-    assert_eq!(&fs::read(&wal).unwrap()[..legacy.len()], &legacy);
-    let (_, entries) = open_journal(&path).unwrap();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].written_at_micros, None);
-    assert_eq!(entries[1].id, new.id);
-    assert_eq!(entries[1].written_at_micros, new.written_at_micros);
 }
 
 #[tokio::test]
@@ -477,19 +422,4 @@ fn queue_symlinks_cannot_redirect_scanning_or_truncation_into_another_file() {
         std::fs::read(&protected).unwrap(),
         b"do not truncate this file"
     );
-}
-
-#[test]
-fn custom_journal_format_round_trips_and_rejects_other_magic() {
-    let custom = JournalFormat::new(*b"CUSTOM02", Some(*b"CUSTOM01"));
-    let entry = golden_entry();
-    let encoded = super::encode(&entry, custom);
-    assert_eq!(&encoded[..8], b"CUSTOM02");
-    let (decoded, consumed) = super::decode(&encoded, custom).unwrap();
-    assert_eq!(consumed, encoded.len());
-    assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].id, entry.id);
-    assert_eq!(decoded[0].payload, entry.payload);
-    // The default format refuses a custom magic header.
-    assert!(super::decode(&encoded, JournalFormat::default()).is_err());
 }

@@ -10,63 +10,119 @@ A hardened SQLite sole-writer kernel for Rust (`sqlx` + `tokio`):
 - **Opt-in `durable` feature** (`features = ["durable"]`): file-backed append-only command journal (`O_NOFOLLOW`, `0o600`/`0o700` permissions, SHA-256 header and payload checksums, idempotent replay via `write_operation_receipts`).
 - **Opt-in `test-support` feature** (dev-dependency only): deterministic write-fault injection (`hold`, `fill_queue`, `fail_commit_after`, `execute`, `WriterClock::pin`, `Writer::abort_for_test`).
 
-## Recommended pattern: hide the plumbing behind a domain `Store`
+## Recommended layout: separate SQL (`store.rs`) from writer wiring (`db.rs`)
 
-HTTP handlers, workers, and business logic should **never** construct `WriteCommand`s, `oneshot` channels, or call `transact` directly.
+Keep SQL queries, sole-writer plumbing, and application handlers in separate layers:
 
-Instead, wrap `Database` in a small domain `Store` struct that exposes ordinary async methods for reads and writes, keeping the `Mutation` enum and SQL private inside the store module:
+1. **`store.rs`** holds **all SQL queries** (reads on `&SqlitePool`, writes on `&mut SqliteConnection`) — zero `sole-writer`, channel, or transaction-queue code.
+2. **`db.rs`** **wires `sole_writer::Database` and your stores together** — owns the `WriteCommand` dispatch and `transact(...)` calls, with zero SQL.
+3. **Handlers and workers** only see `AppDb` and call plain async methods.
+
+### 1. Pure SQL store (`src/items/store.rs`)
 
 ```rust,ignore
-// src/items/store.rs
-use sole_writer::{transact, Applied, Database, WriteCommand, WriteError, WriterContext};
-use tokio::sync::oneshot;
+// src/items/store.rs — all DB queries live here; no sole-writer imports.
+use sqlx::{SqliteConnection, SqlitePool};
+use time::OffsetDateTime;
 
-/// Domain-facing handle handed to handlers and services.
-/// Callers see only typed async methods — no channels, locks, or transactions.
-#[derive(Clone)]
-pub struct ItemStore {
-    db: Database,
-}
+#[derive(Clone, Default)]
+pub struct ItemStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ItemError {
     #[error("item already exists")]
     Duplicate,
     #[error(transparent)]
-    Write(#[from] WriteError),
-    #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
 
 impl ItemStore {
-    pub fn new(db: Database) -> Self {
-        Self { db }
-    }
-
-    /// Reads run concurrently against the enforced read-only pool (`query_only = ON`).
-    pub async fn list(&self) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    pub async fn list(&self, pool: &SqlitePool) -> Result<Vec<(i64, String)>, sqlx::Error> {
         sqlx::query_as("SELECT id, label FROM items ORDER BY id")
-            .fetch_all(self.db.readers())
+            .fetch_all(pool)
             .await
     }
 
+    pub async fn create(
+        &self,
+        conn: &mut SqliteConnection,
+        label: &str,
+        now: OffsetDateTime,
+    ) -> Result<i64, ItemError> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE label = ?)")
+                .bind(label)
+                .fetch_one(&mut *conn)
+                .await?;
+        if exists {
+            return Err(ItemError::Duplicate);
+        }
+        sqlx::query_scalar("INSERT INTO items(label, created_at) VALUES (?, ?) RETURNING id")
+            .bind(label)
+            .bind(now.unix_timestamp())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(Into::into)
+    }
+}
+```
+
+### 2. Wire stores to the sole writer (`src/db.rs`)
+
+```rust,ignore
+// src/db.rs — injects the store alongside sole-writer; zero SQL here.
+use sole_writer::{transact, Applied, Database, WriteCommand, WriteError, WriterContext};
+use tokio::sync::oneshot;
+
+use crate::items::store::{ItemError, ItemStore};
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error(transparent)]
+    Item(#[from] ItemError),
+    #[error(transparent)]
+    Write(#[from] WriteError),
+}
+
+/// Application database facade handed to handlers and workers.
+#[derive(Clone)]
+pub struct AppDb {
+    db: Database,
+    items: ItemStore,
+}
+
+impl AppDb {
+    pub fn new(db: Database, items: ItemStore) -> Self {
+        Self { db, items }
+    }
+
+    /// Reads run concurrently against the enforced read-only pool (`query_only = ON`).
+    pub async fn list_items(&self) -> Result<Vec<(i64, String)>, sqlx::Error> {
+        self.items.list(self.db.readers()).await
+    }
+
     /// Writes are admitted to the sole writer behind bounded backpressure.
-    pub async fn create(&self, label: String) -> Result<i64, ItemError> {
+    pub async fn create_item(&self, label: String) -> Result<i64, DbError> {
+        let items = self.items.clone();
         self.db
             .mutations()
             .send(
-                |respond_to| Mutation::Create { label, respond_to },
-                ItemError::Write(WriteError::OutcomeUnknown),
+                |respond_to| Mutation::CreateItem {
+                    items,
+                    label,
+                    respond_to,
+                },
+                DbError::Write(WriteError::OutcomeUnknown),
             )
             .await
     }
 }
 
-/// Private to the store module: every write this domain can perform.
 enum Mutation {
-    Create {
+    CreateItem {
+        items: ItemStore,
         label: String,
-        respond_to: oneshot::Sender<Result<i64, ItemError>>,
+        respond_to: oneshot::Sender<Result<i64, DbError>>,
     },
 }
 
@@ -74,26 +130,14 @@ impl WriteCommand for Mutation {
     fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
         Box::pin(async move {
             match *self {
-                Self::Create { label, respond_to } => {
+                Self::CreateItem {
+                    items,
+                    label,
+                    respond_to,
+                } => {
                     let now = cx.now();
                     transact(cx, respond_to, async |conn| {
-                        let exists: bool = sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM items WHERE label = ?)",
-                        )
-                        .bind(&label)
-                        .fetch_one(&mut *conn)
-                        .await?;
-                        if exists {
-                            return Err(ItemError::Duplicate);
-                        }
-                        let id = sqlx::query_scalar(
-                            "INSERT INTO items(label, created_at) VALUES (?, ?) RETURNING id",
-                        )
-                        .bind(&label)
-                        .bind(now.unix_timestamp())
-                        .fetch_one(&mut *conn)
-                        .await?;
-                        Ok(id)
+                        items.create(conn, &label, now).await.map_err(DbError::from)
                     })
                     .await
                 }
@@ -103,12 +147,14 @@ impl WriteCommand for Mutation {
 }
 ```
 
-At startup, open the database once, supervise `Writer::run(shutdown)` alongside your server, and hand `ItemStore::new(db)` to your routes:
+### 3. Startup and callers (`src/main.rs`)
 
 ```rust,ignore
 use std::sync::Arc;
 use sole_writer::{Database, NoopObserver, OpenOptions};
 use tokio_util::sync::CancellationToken;
+
+use crate::{db::AppDb, items::store::ItemStore};
 
 let (db, writer) = Database::open(
     OpenOptions::new("state/app.sqlite3", 64),
@@ -120,17 +166,19 @@ let (db, writer) = Database::open(
 )
 .await?;
 
-let store = ItemStore::new(db.clone());
+let app_db = AppDb::new(db, ItemStore);
 let shutdown = CancellationToken::new();
 
-// Handlers only ever see `store`:
-//   let id = store.create("hull-1".into()).await?;
-//   let items = store.list().await?;
+// Handlers and workers only see `app_db`:
+//   let id = app_db.create_item("hull-1".into()).await?;
+//   let items = app_db.list_items().await?;
 
 // On shutdown: cancel `shutdown` and await `writer.run(shutdown)` so admitted
 // writes drain and read pools close before the writable connection checkpoints.
 writer.run(shutdown).await?;
 ```
+
+In larger multi-domain apps, each domain can keep its own `store.rs` (SQL) and `writes.rs` (`Mutation` + `WriteCommand`) and wire them all onto the same `sole_writer::Database` in `db.rs`.
 
 ## Feature flags
 
