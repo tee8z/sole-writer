@@ -15,7 +15,7 @@ A hardened SQLite sole-writer kernel for Rust (`sqlx` + `tokio`):
 Keep SQL queries, sole-writer plumbing, and application handlers in separate layers:
 
 1. **`store.rs`** holds **all SQL queries** (reads on `&SqlitePool`, writes on `&mut SqliteConnection`) — zero `sole-writer`, channel, or transaction-queue code.
-2. **`db.rs`** **wires `sole_writer::Database` and your stores together** — owns the `WriteCommand` dispatch and `transact(...)` calls, with zero SQL.
+2. **`db.rs`** **wires `sole_writer::Database` and your stores together** — annotates async write methods with `#[sole_writer::write(conn, now)]` (or `#[sole_writer::write(conn)]`), with zero SQL and no channel or transaction boilerplate.
 3. **Handlers and workers** only see `AppDb` and call plain async methods.
 
 ### 1. Pure SQL store (`src/items/store.rs`)
@@ -36,6 +36,8 @@ pub struct Item {
 
 #[derive(Debug, Clone)]
 pub struct NewItem {
+    /// Caller-supplied key so retries after `WriteError::OutcomeUnknown` never duplicate rows.
+    pub idempotency_key: String,
     pub label: String,
     pub priority: i64,
     pub notes: Option<String>,
@@ -63,26 +65,38 @@ impl ItemStore {
         .await
     }
 
-    /// Full-object write: inserts a `NewItem` and returns the stored `Item`.
+    /// Idempotent full-object write: if `idempotency_key` was already committed, returns
+    /// the existing `Item` instead of creating a duplicate.
     pub async fn create(
         &self,
         conn: &mut SqliteConnection,
         item: &NewItem,
         now: OffsetDateTime,
     ) -> Result<Item, ItemError> {
-        let exists: bool =
+        if let Some(existing) = sqlx::query_as::<_, Item>(
+            "SELECT id, label, priority, notes, created_at \
+             FROM items WHERE idempotency_key = ?",
+        )
+        .bind(&item.idempotency_key)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(existing);
+        }
+        let label_taken: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE label = ?)")
                 .bind(&item.label)
                 .fetch_one(&mut *conn)
                 .await?;
-        if exists {
+        if label_taken {
             return Err(ItemError::Duplicate);
         }
         sqlx::query_as(
-            "INSERT INTO items(label, priority, notes, created_at) \
-             VALUES (?, ?, ?, ?) \
+            "INSERT INTO items(idempotency_key, label, priority, notes, created_at) \
+             VALUES (?, ?, ?, ?, ?) \
              RETURNING id, label, priority, notes, created_at",
         )
+        .bind(&item.idempotency_key)
         .bind(&item.label)
         .bind(item.priority)
         .bind(&item.notes)
@@ -115,10 +129,11 @@ impl ItemStore {
 
 ### 2. Wire stores to the sole writer (`src/db.rs`)
 
+Put `#[sole_writer::write(conn, now)]` (or `#[sole_writer::write(conn)]`) right above any async method to route it through `self.db` inside a sole-writer transaction — no `Mutation` enum, no `WriteCommand` impl, no `oneshot`, no `transact(...)`, no manual `.clone()` on store fields:
+
 ```rust,ignore
 // src/db.rs — injects the store alongside sole-writer; zero SQL here.
-use sole_writer::{transact, Applied, Database, WriteCommand, WriteError, WriterContext};
-use tokio::sync::oneshot;
+use sole_writer::{Database, WriteError};
 
 use crate::items::store::{Item, ItemError, ItemStore, NewItem};
 
@@ -147,85 +162,33 @@ impl AppDb {
         self.items.list(self.db.readers()).await
     }
 
-    /// Full-object write admitted to the sole writer behind bounded backpressure.
+    /// Full-object idempotent write routed through `self.db` on the sole writer.
+    #[sole_writer::write(conn, now)]
     pub async fn create_item(&self, item: NewItem) -> Result<Item, DbError> {
-        let items = self.items.clone();
-        self.db
-            .mutations()
-            .send(
-                |respond_to| Mutation::CreateItem {
-                    items,
-                    item,
-                    respond_to,
-                },
-                DbError::Write(WriteError::OutcomeUnknown),
-            )
-            .await
+        self.items.create(conn, &item, now).await
     }
 
     /// Single-field write on the same sole writer.
+    #[sole_writer::write(conn)]
     pub async fn rename_item(&self, id: i64, label: String) -> Result<(), DbError> {
-        let items = self.items.clone();
-        self.db
-            .mutations()
-            .send(
-                |respond_to| Mutation::RenameItem {
-                    items,
-                    id,
-                    label,
-                    respond_to,
-                },
-                DbError::Write(WriteError::OutcomeUnknown),
-            )
-            .await
-    }
-}
-
-enum Mutation {
-    CreateItem {
-        items: ItemStore,
-        item: NewItem,
-        respond_to: oneshot::Sender<Result<Item, DbError>>,
-    },
-    RenameItem {
-        items: ItemStore,
-        id: i64,
-        label: String,
-        respond_to: oneshot::Sender<Result<(), DbError>>,
-    },
-}
-
-impl WriteCommand for Mutation {
-    fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
-        Box::pin(async move {
-            match *self {
-                Self::CreateItem {
-                    items,
-                    item,
-                    respond_to,
-                } => {
-                    let now = cx.now();
-                    transact(cx, respond_to, async |conn| {
-                        items.create(conn, &item, now).await.map_err(DbError::from)
-                    })
-                    .await
-                }
-                Self::RenameItem {
-                    items,
-                    id,
-                    label,
-                    respond_to,
-                } => {
-                    transact(cx, respond_to, async |conn| {
-                        items.rename(conn, id, &label).await.map_err(DbError::from)
-                    })
-                    .await
-                }
-            }
-        })
+        self.items.rename(conn, id, &label).await
     }
 }
 ```
+
+Need multiple store operations in one atomic SQLite transaction? Just write them in the same method — `#[sole_writer::write]` automatically clones every referenced `self.<field>` (`self.items`, `self.audit`, …) into the transaction closure:
+
+```rust,ignore
+#[sole_writer::write(conn, now)]
+pub async fn create_and_audit(&self, item: NewItem) -> Result<Item, DbError> {
+    let created = self.items.create(conn, &item, now).await?;
+    self.audit.record(conn, created.id, "created", now).await?;
+    Ok(created)
+}
+```
+
+- Using a different field name (or a free function)? Pass `#[sole_writer::write(db = self.writer, conn, now)]`.
+- Prefer an explicit command enum per domain (or `default-features = false` without proc-macros)? Implement `WriteCommand` directly and dispatch via `db.mutations().send(...)` + `transact(...)`, or call `db.write(...)`.
 
 ### 3. Startup and callers (`src/main.rs`)
 
@@ -253,11 +216,13 @@ let app_db = AppDb::new(db, ItemStore);
 let shutdown = CancellationToken::new();
 
 // Handlers and workers only see `app_db`:
-//   let item = app_db.create_item(NewItem {
+//   let new_item = NewItem {
+//       idempotency_key: "req-42".into(),
 //       label: "hull-1".into(),
 //       priority: 1,
 //       notes: Some("initial drydock".into()),
-//   }).await?;
+//   };
+//   let item = app_db.create_item(new_item).await?;
 //   app_db.rename_item(item.id, "hull-1a".into()).await?;
 //   let items = app_db.list_items().await?;
 
@@ -266,14 +231,61 @@ let shutdown = CancellationToken::new();
 writer.run(shutdown).await?;
 ```
 
-In larger multi-domain apps, each domain can keep its own `store.rs` (SQL) and `writes.rs` (`Mutation` + `WriteCommand`) and wire them all onto the same `sole_writer::Database` in `db.rs`.
+### 4. Idempotent retries on `Unavailable` / `OutcomeUnknown`
+
+Because `ItemStore::create` keys on `idempotency_key` inside the sole-writer transaction, callers can safely retry both `WriteError::Unavailable` (never admitted) and `WriteError::OutcomeUnknown` (admitted, caller timed out waiting) with the **same** key without duplicating rows:
+
+```rust,ignore
+use std::time::Duration;
+use sole_writer::WriteError;
+
+async fn create_with_retry(app_db: &AppDb, item: NewItem) -> Result<Item, DbError> {
+    let mut backoff = Duration::from_millis(50);
+    for attempt in 0..3 {
+        match app_db.create_item(item.clone()).await {
+            Ok(created) => return Ok(created),
+            Err(DbError::Write(WriteError::Unavailable | WriteError::OutcomeUnknown))
+                if attempt < 2 =>
+            {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+```
+
+For operations that must survive a process crash *before* SQLite commits (and return persisted `Queued` / `Succeeded` / `Rejected` receipts across restarts), enable `features = ["durable"]` and use `Database::open_durable` with `db.mutations().durable().submit(operation_id, payload)`.
+
+## Write error semantics
+
+Every write returns `WriteError` for queue or storage failures (full details also live in the rustdoc on `WriteError` and `durable::SubmitError`):
+
+- **`WriteError::Unavailable`** — Rejected *before* admission (the write queue is full or the server is shutting down). Nothing ran; safe to retry immediately or return `503` / `429` with `Retry-After`.
+- **`WriteError::OutcomeUnknown`** — The write *was* admitted to the queue and will still run to completion on the sole writer, but the caller stopped waiting before a reply arrived (its wait in the queue exceeded `OpenOptions::queue_wait`, default 2s, or the reply channel closed). It does **not** mean data was lost or corrupted — it means the caller does not know yet whether it committed, so inspect state or retry with the same idempotency key (or enable `durable` for persisted operation receipts) rather than blindly repeating a non-idempotent write.
+- **`WriteError::Database(sqlx::Error)`** — SQLite returned an error; the transaction rolled back cleanly and the writer kept running.
 
 ## Feature flags
 
 | Feature | Default | Purpose |
 | --- | --- | --- |
+| `macros` | on | `#[sole_writer::write(conn, now)]` attribute macro (`sole-writer-macros`) |
 | `durable` | off | File-backed durable command journal and idempotent receipts (`write_operation_receipts`) |
 | `test-support` | off | Write-fault injection seams for integration tests (enable only in `[dev-dependencies]`) |
+
+## Verification & testing
+
+A reproducible Nix flake (`flake.nix`) and `justfile` are included so anyone can run the full test, property-test, fuzz, and mutation-testing suite locally:
+
+| Command | What it runs | Latest verified result (`v0.2.1`) |
+| --- | --- | --- |
+| `nix develop -c just check` | `cargo fmt --check`, `clippy -D warnings` (all feature sets), unit + integration + macro + property tests across `--no-default-features`, default, `--features durable`, and `--all-features` | **59 / 59 tests passed** (`--all-features`), 0 warnings |
+| `nix develop -c just proptest 128` | `proptest` suites: concurrent linearizability, idempotent retries, atomic rollback, durable crash/restart replay, and durable journal round-trip/truncation/bit-flip invariants | **3 suites × 128 cases passed** |
+| `nix develop .#fuzz -c just fuzz-check` | Verifies the `durable_journal` libFuzzer target builds under `--cfg fuzzing` | Passed |
+| `nix develop .#fuzz -c just fuzz 20` | Runs libFuzzer on the `SOLEWQ01` durable journal codec | **263,314 runs in 21s, 0 crashes** (`344` edges, `724` features) |
+| `nix develop -c just mutants` | Runs `cargo-mutants` mutation testing over `src/` and `macros/src/` (`.cargo/mutants.toml`) | **155 / 155 viable mutants caught (100%)** (`81` unviable, `0` missed, `0` timeouts) |
 
 ## License
 

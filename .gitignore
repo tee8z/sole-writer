@@ -1,2 +1,7 @@
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/mutants.out*/
+/proptest-regressions/
 Cargo.lock

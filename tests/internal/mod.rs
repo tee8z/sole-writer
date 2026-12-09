@@ -198,7 +198,9 @@ async fn abort_before_shutdown_observation_stops_running_and_queued_writes() {
         shutdown.cancel();
         supervisor.abort();
         assert!(bounded(supervisor).await.unwrap_err().is_cancelled());
-        bounded(release.closed()).await;
+        timeout(Duration::from_secs(5), release.closed())
+            .await
+            .expect("abandoned writer stopped running write promptly");
         assert!(matches!(
             bounded(busy).await.unwrap(),
             Err(WriteError::OutcomeUnknown)
@@ -350,7 +352,50 @@ async fn an_injected_failure_rolls_back_a_successful_apply_once() {
         2
     );
     assert_eq!(count(&db, "SELECT count(*) FROM kept").await, 2);
+
+    // Skipping one commit lets the next write commit and rolls back the second.
+    db.mutations().fail_commit_after(1).await;
+    assert_eq!(
+        execute(&db, "INSERT INTO kept VALUES (3)").await.unwrap(),
+        1
+    );
+    let second_failed = execute(&db, "INSERT INTO kept VALUES (4)").await;
+    assert!(
+        matches!(&second_failed, Err(WriteError::Database(error)) if error.to_string().contains("injected failure before commit")),
+        "{second_failed:?}"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM kept").await, 3);
+    assert_eq!(
+        execute(&db, "INSERT INTO kept VALUES (4)").await.unwrap(),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM kept").await, 4);
     close(writer).await;
+}
+
+#[tokio::test]
+async fn abort_for_test_waits_for_writer_task_cancellation_before_returning() {
+    let tmp = TempDir::new().unwrap();
+    let (db, writer, _) = open_db(&tmp.path().join("abort-sync.db"), 2).await;
+    let (running, release) = db.mutations().hold();
+    bounded(running).await.unwrap();
+    // `abort_for_test` awaits the aborted writer task so its resources (including the held
+    // oneshot receiver) are already dropped synchronously when the call returns.
+    writer.abort_for_test().await;
+    assert!(
+        release.is_closed(),
+        "writer task was still alive after abort_for_test returned"
+    );
+    #[cfg(feature = "durable")]
+    {
+        let (tx, _rx) = oneshot::channel();
+        let cmd = crate::store::TestMutation::Execute {
+            statements: vec![],
+            hold: None,
+            respond_to: tx,
+        };
+        assert_eq!(crate::WriteCommand::durable_operation(&cmd), None);
+    }
 }
 
 #[tokio::test]
@@ -510,6 +555,248 @@ async fn read_only_database_reads_and_refuses_writes() {
         .expect("readiness waited behind saturated read pool"));
     drop(held);
 
+    ro.stop_readiness();
+    assert!(!ro.is_ready().await);
+    // `ping` still answers while the health pool is open, even after readiness stops.
+    ro.ping().await.unwrap();
     ro.close().await;
     assert!(!ro.is_ready().await);
+    assert!(ro.ping().await.is_err());
+}
+
+#[tokio::test]
+async fn open_options_write_outcome_decode_and_readiness_controls() {
+    assert_eq!(WriteOutcome::Committed.as_str(), "committed");
+    assert_eq!(WriteOutcome::RolledBack.as_str(), "rolled_back");
+    assert_eq!(WriteOutcome::Failed.as_str(), "failed");
+    assert_eq!(WriteOutcome::Rejected.as_str(), "rejected");
+    assert_eq!(WriteOutcome::ReplyLost.as_str(), "reply_lost");
+
+    assert_eq!(crate::decode::<u64>("42").unwrap(), 42);
+    assert!(crate::decode::<u64>("not-a-number").is_err());
+
+    let opts = OpenOptions::new("state.db", 8)
+        .reader_max_connections(3)
+        .lock_wait(Duration::from_secs(7))
+        .health_wait(Duration::from_secs(4))
+        .queue_wait(Duration::from_secs(9));
+    assert_eq!(opts.reader_max_connections, 3);
+    assert_eq!(opts.lock_wait, Duration::from_secs(7));
+    assert_eq!(opts.health_wait, Duration::from_secs(4));
+    assert_eq!(opts.queue_wait, Duration::from_secs(9));
+
+    let tmp = TempDir::new().unwrap();
+    let (db, writer, _) = open_db(&tmp.path().join("ready.db"), 2).await;
+    #[cfg(feature = "durable")]
+    assert!(db.mutations().try_durable().is_none());
+    assert!(db.is_ready().await);
+    db.stop_readiness();
+    assert!(!db.is_ready().await);
+    // Direct ping still succeeds while the database is open.
+    db.ping().await.unwrap();
+    close(writer).await;
+    assert!(db.ping().await.is_err());
+}
+
+#[tokio::test]
+async fn database_write_closure_runs_store_writes_with_rollback_and_clock() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Item {
+        id: i64,
+        label: String,
+        priority: i64,
+        notes: Option<String>,
+        created_at: i64,
+    }
+
+    impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for Item {
+        fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+            use sqlx::Row;
+            Ok(Self {
+                id: row.try_get("id")?,
+                label: row.try_get("label")?,
+                priority: row.try_get("priority")?,
+                notes: row.try_get("notes")?,
+                created_at: row.try_get("created_at")?,
+            })
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct NewItem {
+        label: String,
+        priority: i64,
+        notes: Option<String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct ItemStore;
+
+    #[derive(Debug, thiserror::Error)]
+    enum ItemError {
+        #[error("not found")]
+        NotFound,
+        #[error("duplicate")]
+        Duplicate,
+        #[error(transparent)]
+        Sqlx(#[from] sqlx::Error),
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    enum DbError {
+        #[error(transparent)]
+        Item(#[from] ItemError),
+        #[error(transparent)]
+        Write(#[from] WriteError),
+    }
+
+    impl ItemStore {
+        async fn list(&self, pool: &sqlx::SqlitePool) -> Result<Vec<Item>, sqlx::Error> {
+            sqlx::query_as("SELECT id, label, priority, notes, created_at FROM items ORDER BY id")
+                .fetch_all(pool)
+                .await
+        }
+
+        async fn create(
+            &self,
+            conn: &mut sqlx::SqliteConnection,
+            item: &NewItem,
+            now: time::OffsetDateTime,
+        ) -> Result<Item, ItemError> {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE label = ?)")
+                    .bind(&item.label)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if exists {
+                return Err(ItemError::Duplicate);
+            }
+            sqlx::query_as(
+                "INSERT INTO items(label, priority, notes, created_at) \
+                 VALUES (?, ?, ?, ?) \
+                 RETURNING id, label, priority, notes, created_at",
+            )
+            .bind(&item.label)
+            .bind(item.priority)
+            .bind(&item.notes)
+            .bind(now.unix_timestamp())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(Into::into)
+        }
+
+        async fn rename(
+            &self,
+            conn: &mut sqlx::SqliteConnection,
+            id: i64,
+            label: &str,
+        ) -> Result<(), ItemError> {
+            let updated = sqlx::query("UPDATE items SET label = ? WHERE id = ?")
+                .bind(label)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+            if updated == 0 {
+                return Err(ItemError::NotFound);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct AppDb {
+        db: Database,
+        items: ItemStore,
+    }
+
+    impl AppDb {
+        async fn list_items(&self) -> Result<Vec<Item>, sqlx::Error> {
+            self.items.list(self.db.readers()).await
+        }
+
+        async fn create_item(&self, item: NewItem) -> Result<Item, DbError> {
+            let items = self.items.clone();
+            self.db
+                .write(move |conn, now| {
+                    Box::pin(async move { Ok(items.create(conn, &item, now).await?) })
+                })
+                .await
+        }
+
+        async fn rename_item(&self, id: i64, label: String) -> Result<(), DbError> {
+            let items = self.items.clone();
+            self.db
+                .mutations()
+                .write(move |conn, _| {
+                    Box::pin(async move { Ok(items.rename(conn, id, &label).await?) })
+                })
+                .await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (db, writer) = Database::open(
+        OpenOptions::new(tmp.path().join("closure.db"), 2),
+        async |conn| {
+            sqlx::query(
+                "CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT NOT NULL UNIQUE,
+                    priority INTEGER NOT NULL,
+                    notes TEXT,
+                    created_at INTEGER NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            Ok(())
+        },
+        Arc::new(NoopObserver),
+    )
+    .await
+    .unwrap();
+
+    let pinned = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    db.mutations().clock().pin(Some(pinned));
+
+    let app_db = AppDb {
+        db: db.clone(),
+        items: ItemStore,
+    };
+
+    let item = app_db
+        .create_item(NewItem {
+            label: "hull-1".into(),
+            priority: 2,
+            notes: Some("drydock".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(item.label, "hull-1");
+    assert_eq!(item.created_at, 1_800_000_000);
+
+    let dup = app_db
+        .create_item(NewItem {
+            label: "hull-1".into(),
+            priority: 9,
+            notes: None,
+        })
+        .await;
+    assert!(matches!(dup, Err(DbError::Item(ItemError::Duplicate))));
+
+    app_db.rename_item(item.id, "hull-1a".into()).await.unwrap();
+    let listed = app_db.list_items().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].label, "hull-1a");
+
+    let _full = db.mutations().fill_queue().await;
+    let rejected = app_db.rename_item(item.id, "never".into()).await;
+    assert!(matches!(
+        rejected,
+        Err(DbError::Write(WriteError::Unavailable))
+    ));
+    drop(_full);
+
+    close(writer).await;
 }

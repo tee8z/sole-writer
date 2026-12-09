@@ -193,14 +193,24 @@ pub struct Receipt {
     pub error_code: Option<String>,
 }
 
+/// Errors returned when submitting a command to the durable journal ([`Producer::submit`]).
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
+    /// Rejected before persisting to the journal because the write queue, appender inbox, or
+    /// journal disk quota is full, or shutdown has begun. Nothing was journaled; safe to retry.
     #[error("write queue unavailable")]
     Full,
+    /// The operation ID already exists in the journal or `write_operation_receipts` with a
+    /// different payload hash (map to HTTP `409 Conflict`).
     #[error("operation ID was already used for different command data")]
     Conflict,
+    /// The operation ID is nil, the payload exceeds [`MAX_PAYLOAD`], or [`Commands::decode`]
+    /// rejected the payload before journaling.
     #[error("invalid durable operation")]
     Invalid,
+    /// Persisting or checking the durable journal/receipts failed. If an append may have
+    /// completed before acknowledgment, query [`Producer::status`] or retry with the same
+    /// operation ID rather than minting a new one.
     #[error("durable queue unavailable")]
     Storage,
 }
