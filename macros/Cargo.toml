@@ -1,11 +1,15 @@
 [package]
 name = "sole-writer-macros"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-description = "Procedural macros for sole-writer"
+description = "Procedural macros for sole-writer (#[sole_writer::write])"
+homepage = "https://github.com/tee8z/sole-writer"
 repository = "https://github.com/tee8z/sole-writer"
+documentation = "https://docs.rs/sole-writer"
+keywords = ["sqlite", "sqlx", "tokio", "macros"]
+categories = ["database", "asynchronous"]
 
 [lib]
 proc-macro = true

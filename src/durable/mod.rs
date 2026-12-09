@@ -666,7 +666,7 @@ async fn transaction(
 #[cfg(any(test, feature = "test-support"))]
 struct TestCommands;
 
-/// [`TestCommands`], for tests that open a database with a durable queue.
+/// Test command set for tests that open a database with a durable queue.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_commands() -> Arc<dyn Commands> {
     Arc::new(TestCommands)
