@@ -10,6 +10,23 @@ A hardened SQLite sole-writer kernel for Rust (`sqlx` + `tokio`):
 - **Opt-in `durable` feature** (`features = ["durable"]`): file-backed append-only command journal (`O_NOFOLLOW`, `0o600`/`0o700` permissions, SHA-256 header and payload checksums, idempotent replay via `write_operation_receipts`).
 - **Opt-in `test-support` feature** (dev-dependency only): deterministic write-fault injection (`hold`, `fill_queue`, `fail_commit_after`, `execute`, `WriterClock::pin`, `Writer::abort_for_test`).
 
+## Installation
+
+```toml
+[dependencies]
+sole-writer = "0.2"
+
+# Optional: file-backed durable command journal + persisted receipts
+# sole-writer = { version = "0.2", features = ["durable"] }
+
+# Optional: omit the #[sole_writer::write] proc-macro crate
+# sole-writer = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+# Optional: deterministic write-fault injection seams for integration tests
+sole-writer = { version = "0.2", features = ["test-support"] }
+```
+
 ## Recommended layout: separate SQL (`store.rs`) from writer wiring (`db.rs`)
 
 Keep SQL queries, sole-writer plumbing, and application handlers in separate layers:
@@ -275,11 +292,28 @@ Every write returns `WriteError` for queue or storage failures (full details als
 | `durable` | off | File-backed durable command journal and idempotent receipts (`write_operation_receipts`) |
 | `test-support` | off | Write-fault injection seams for integration tests (enable only in `[dev-dependencies]`) |
 
-## Verification & testing
+## Testing & hardening
 
-A reproducible Nix flake (`flake.nix`) and `justfile` are included so anyone can run the full test, property-test, fuzz, and mutation-testing suite locally:
+A SQLite write kernel sits on the critical path of data durability and availability, so `sole-writer` is verified across four layers — deterministic fault-injection tests, property-based tests, coverage-guided fuzzing, and mutation testing:
 
-| Command | What it runs | Latest verified result (`v0.2.1`) |
+- **Deterministic concurrency & fault-injection suite (`59` tests with `--all-features`)**:
+  - **Admission & backpressure**: strict FIFO write ordering, immediate `WriteError::Unavailable` rejection on full queues or shutdown, bounded caller `queue_wait` returning `WriteError::OutcomeUnknown` *without* interrupting already-running or already-admitted transactions, and lost caller reply channels still committing cleanly.
+  - **Shutdown & WAL/Litestream checkpoint safety**: drains every accepted write, closes reader and health pools before the writable connection, and asserts the SQLite `-wal` file is cleanly removed after shutdown; abandoning/dropping `Writer` aborts and rolls back in-flight work.
+  - **Read-only isolation & health checks**: enforces `read_only(true)` + `PRAGMA query_only = ON` (rejecting writes on reader pools) and verifies readiness probes still respond promptly while every connection in the read pool is saturated.
+  - **Durable journal hardening (`features = ["durable"]`)**: `O_NOFOLLOW` symlink rejection, private `0o600`/`0o700` file-mode checks, golden SHA-256 digest & RFC 3339 timestamp pinning, crash-after-commit-before-compaction replay without double-applying, disk quota compaction, transient receipt-read retry backoff, corrupt-receipt fail-closed shutdown, and rollback-safety guards.
+  - **Proc-macro & store ergonomics (`features = ["macros"]`)**: parser/expander diagnostics, `self.<field>` auto-hoisting deduplication, nested-item hygiene, pinned writer clocks, full-object idempotent creates, single-field updates, and multi-store atomic rollbacks.
+- **Property-based tests (`proptest`, 3 suites × 128 cases)**:
+  - Concurrent linearizability across parallel tasks with idempotent keys and multi-statement atomic rollback.
+  - Durable queue idempotency, conflicting payload rejection, and crash/restart replay across arbitrary command sequences.
+  - `SOLEWQ01` journal record encoding/decoding under random payloads, tail truncations, and single-bit corruptions.
+- **Coverage-guided fuzzing (`cargo-fuzz` / libFuzzer)**:
+  - `durable_journal` fuzz target hammering the `SOLEWQ01` frame decoder and recovery replay against arbitrary byte streams (`263,314` runs in 21s, `0` crashes, `344` edges, `724` features).
+- **Mutation testing (`cargo-mutants`)**:
+  - **155 / 155 viable mutants caught (100% kill rate)** across both `src/` and `macros/src/` (`81` unviable, `0` missed, `0` timeouts), ensuring every guard, boundary check, rollback path, and error branch is actively asserted by tests.
+
+A reproducible Nix flake (`flake.nix`) and `justfile` are included so anyone can run every check locally:
+
+| Command | What it runs | Verified result (`v0.2.2`) |
 | --- | --- | --- |
 | `nix develop -c just check` | `cargo fmt --check`, `clippy -D warnings` (all feature sets), unit + integration + macro + property tests across `--no-default-features`, default, `--features durable`, and `--all-features` | **59 / 59 tests passed** (`--all-features`), 0 warnings |
 | `nix develop -c just proptest 128` | `proptest` suites: concurrent linearizability, idempotent retries, atomic rollback, durable crash/restart replay, and durable journal round-trip/truncation/bit-flip invariants | **3 suites × 128 cases passed** |

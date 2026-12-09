@@ -5,14 +5,28 @@ resolver = "2"
 
 [package]
 name = "sole-writer"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "SQLite sole-writer kernel for Rust (sqlx + tokio): one writer task behind bounded admission, enforced read-only pool, and optional durable command journal"
+readme = "README.md"
+homepage = "https://github.com/tee8z/sole-writer"
 repository = "https://github.com/tee8z/sole-writer"
+documentation = "https://docs.rs/sole-writer"
 keywords = ["sqlite", "sqlx", "tokio", "wal", "queue"]
 categories = ["database", "asynchronous"]
+exclude = [
+    ".cargo/",
+    ".github/",
+    "flake.nix",
+    "flake.lock",
+    "fuzz/",
+    "justfile",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["macros"]
@@ -24,7 +38,7 @@ durable = ["dep:libc", "dep:rand", "dep:serde", "dep:sha2", "dep:uuid"]
 test-support = []
 
 [dependencies]
-sole-writer-macros = { version = "0.2.1", path = "macros", optional = true }
+sole-writer-macros = { version = "0.2.2", path = "macros", optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
