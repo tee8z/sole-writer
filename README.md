@@ -22,14 +22,32 @@ Keep SQL queries, sole-writer plumbing, and application handlers in separate lay
 
 ```rust,ignore
 // src/items/store.rs — all DB queries live here; no sole-writer imports.
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use time::OffsetDateTime;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct Item {
+    pub id: i64,
+    pub label: String,
+    pub priority: i64,
+    pub notes: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewItem {
+    pub label: String,
+    pub priority: i64,
+    pub notes: Option<String>,
+}
 
 #[derive(Clone, Default)]
 pub struct ItemStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ItemError {
+    #[error("item not found")]
+    NotFound,
     #[error("item already exists")]
     Duplicate,
     #[error(transparent)]
@@ -37,32 +55,60 @@ pub enum ItemError {
 }
 
 impl ItemStore {
-    pub async fn list(&self, pool: &SqlitePool) -> Result<Vec<(i64, String)>, sqlx::Error> {
-        sqlx::query_as("SELECT id, label FROM items ORDER BY id")
-            .fetch_all(pool)
-            .await
+    pub async fn list(&self, pool: &SqlitePool) -> Result<Vec<Item>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, label, priority, notes, created_at FROM items ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
     }
 
+    /// Full-object write: inserts a `NewItem` and returns the stored `Item`.
     pub async fn create(
         &self,
         conn: &mut SqliteConnection,
-        label: &str,
+        item: &NewItem,
         now: OffsetDateTime,
-    ) -> Result<i64, ItemError> {
+    ) -> Result<Item, ItemError> {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE label = ?)")
-                .bind(label)
+                .bind(&item.label)
                 .fetch_one(&mut *conn)
                 .await?;
         if exists {
             return Err(ItemError::Duplicate);
         }
-        sqlx::query_scalar("INSERT INTO items(label, created_at) VALUES (?, ?) RETURNING id")
+        sqlx::query_as(
+            "INSERT INTO items(label, priority, notes, created_at) \
+             VALUES (?, ?, ?, ?) \
+             RETURNING id, label, priority, notes, created_at",
+        )
+        .bind(&item.label)
+        .bind(item.priority)
+        .bind(&item.notes)
+        .bind(now.unix_timestamp())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Single-field write: updates just one column on an existing item.
+    pub async fn rename(
+        &self,
+        conn: &mut SqliteConnection,
+        id: i64,
+        label: &str,
+    ) -> Result<(), ItemError> {
+        let updated = sqlx::query("UPDATE items SET label = ? WHERE id = ?")
             .bind(label)
-            .bind(now.unix_timestamp())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(Into::into)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            return Err(ItemError::NotFound);
+        }
+        Ok(())
     }
 }
 ```
@@ -74,7 +120,7 @@ impl ItemStore {
 use sole_writer::{transact, Applied, Database, WriteCommand, WriteError, WriterContext};
 use tokio::sync::oneshot;
 
-use crate::items::store::{ItemError, ItemStore};
+use crate::items::store::{Item, ItemError, ItemStore, NewItem};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -97,18 +143,35 @@ impl AppDb {
     }
 
     /// Reads run concurrently against the enforced read-only pool (`query_only = ON`).
-    pub async fn list_items(&self) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    pub async fn list_items(&self) -> Result<Vec<Item>, sqlx::Error> {
         self.items.list(self.db.readers()).await
     }
 
-    /// Writes are admitted to the sole writer behind bounded backpressure.
-    pub async fn create_item(&self, label: String) -> Result<i64, DbError> {
+    /// Full-object write admitted to the sole writer behind bounded backpressure.
+    pub async fn create_item(&self, item: NewItem) -> Result<Item, DbError> {
         let items = self.items.clone();
         self.db
             .mutations()
             .send(
                 |respond_to| Mutation::CreateItem {
                     items,
+                    item,
+                    respond_to,
+                },
+                DbError::Write(WriteError::OutcomeUnknown),
+            )
+            .await
+    }
+
+    /// Single-field write on the same sole writer.
+    pub async fn rename_item(&self, id: i64, label: String) -> Result<(), DbError> {
+        let items = self.items.clone();
+        self.db
+            .mutations()
+            .send(
+                |respond_to| Mutation::RenameItem {
+                    items,
+                    id,
                     label,
                     respond_to,
                 },
@@ -121,8 +184,14 @@ impl AppDb {
 enum Mutation {
     CreateItem {
         items: ItemStore,
+        item: NewItem,
+        respond_to: oneshot::Sender<Result<Item, DbError>>,
+    },
+    RenameItem {
+        items: ItemStore,
+        id: i64,
         label: String,
-        respond_to: oneshot::Sender<Result<i64, DbError>>,
+        respond_to: oneshot::Sender<Result<(), DbError>>,
     },
 }
 
@@ -132,12 +201,23 @@ impl WriteCommand for Mutation {
             match *self {
                 Self::CreateItem {
                     items,
-                    label,
+                    item,
                     respond_to,
                 } => {
                     let now = cx.now();
                     transact(cx, respond_to, async |conn| {
-                        items.create(conn, &label, now).await.map_err(DbError::from)
+                        items.create(conn, &item, now).await.map_err(DbError::from)
+                    })
+                    .await
+                }
+                Self::RenameItem {
+                    items,
+                    id,
+                    label,
+                    respond_to,
+                } => {
+                    transact(cx, respond_to, async |conn| {
+                        items.rename(conn, id, &label).await.map_err(DbError::from)
                     })
                     .await
                 }
@@ -154,7 +234,10 @@ use std::sync::Arc;
 use sole_writer::{Database, NoopObserver, OpenOptions};
 use tokio_util::sync::CancellationToken;
 
-use crate::{db::AppDb, items::store::ItemStore};
+use crate::{
+    db::AppDb,
+    items::store::{ItemStore, NewItem},
+};
 
 let (db, writer) = Database::open(
     OpenOptions::new("state/app.sqlite3", 64),
@@ -170,7 +253,12 @@ let app_db = AppDb::new(db, ItemStore);
 let shutdown = CancellationToken::new();
 
 // Handlers and workers only see `app_db`:
-//   let id = app_db.create_item("hull-1".into()).await?;
+//   let item = app_db.create_item(NewItem {
+//       label: "hull-1".into(),
+//       priority: 1,
+//       notes: Some("initial drydock".into()),
+//   }).await?;
+//   app_db.rename_item(item.id, "hull-1a".into()).await?;
 //   let items = app_db.list_items().await?;
 
 // On shutdown: cancel `shutdown` and await `writer.run(shutdown)` so admitted
