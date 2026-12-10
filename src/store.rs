@@ -290,6 +290,39 @@ impl MutationSender {
         })
     }
 
+    /// Run `PRAGMA wal_checkpoint(...)` on the sole writer's connection outside any transaction.
+    ///
+    /// Because write commands execute inside `BEGIN IMMEDIATE` transactions, `PRAGMA wal_checkpoint`
+    /// cannot run inside [`Self::write`]. This serializes the checkpoint on the writer queue between
+    /// transactions without emitting transaction outcome or duration telemetry to [`WriterObserver`].
+    pub async fn checkpoint(
+        &self,
+        mode: crate::CheckpointMode,
+    ) -> Result<crate::WalCheckpoint, WriteError> {
+        struct CheckpointCommand {
+            mode: crate::CheckpointMode,
+            respond_to: oneshot::Sender<Result<crate::WalCheckpoint, WriteError>>,
+        }
+
+        impl WriteCommand for CheckpointCommand {
+            fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
+                Box::pin(async move {
+                    let Self { mode, respond_to } = *self;
+                    let result = cx.checkpoint(mode).await.map_err(WriteError::Database);
+                    cx.drop_active();
+                    let _ = respond_to.send(result);
+                    Ok(())
+                })
+            }
+        }
+
+        self.send(
+            |respond_to| CheckpointCommand { mode, respond_to },
+            WriteError::OutcomeUnknown,
+        )
+        .await
+    }
+
     /// Queue a command without waiting for capacity: a full or closed queue
     /// rejects it immediately.
     pub(crate) fn admit(

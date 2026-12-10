@@ -29,11 +29,16 @@ struct TestObserver {
     failed: AtomicU64,
     rejected: AtomicU64,
     reply_lost: AtomicU64,
+    durations: AtomicU64,
 }
 
 impl TestObserver {
     fn active(&self) -> i64 {
         self.active.load(Ordering::Acquire)
+    }
+
+    fn durations(&self) -> u64 {
+        self.durations.load(Ordering::Acquire)
     }
 
     fn count(&self, outcome: WriteOutcome) -> u64 {
@@ -65,6 +70,10 @@ impl WriterObserver for TestObserver {
             WriteOutcome::ReplyLost => &self.reply_lost,
         }
         .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_duration(&self, _elapsed: Duration) {
+        self.durations.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1024,4 +1033,76 @@ async fn mutation_sender_is_closed_tracks_shutdown_and_writer_exit() {
         db2.mutations().is_closed(),
         "dropped writer receiver closes the queue"
     );
+}
+
+#[tokio::test]
+async fn checkpoint_runs_outside_transactions_without_polluting_tx_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let observer = Arc::new(TestObserver::default());
+    let (db, writer) = Database::open(
+        OpenOptions::new(tmp.path().join("checkpoint.db"), 4),
+        async |conn| {
+            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        },
+        observer.clone(),
+    )
+    .await
+    .unwrap();
+
+    bounded(execute(&db, "INSERT INTO items VALUES (1)"))
+        .await
+        .unwrap();
+    assert_eq!(observer.count(WriteOutcome::Committed), 1);
+    assert_eq!(observer.durations(), 1);
+    assert_eq!(observer.active(), 0);
+
+    // Passive checkpoint checkpoints committed WAL frames without failing with SQLITE_LOCKED
+    // and without recording transaction outcome or duration metrics.
+    let passive = bounded(db.checkpoint(crate::CheckpointMode::Passive))
+        .await
+        .unwrap();
+    assert_eq!(passive.busy, 0);
+    assert!(passive.log_frames >= 1);
+    assert_eq!(passive.log_frames, passive.checkpointed_frames);
+    assert_eq!(observer.active(), 0);
+    assert_eq!(observer.count(WriteOutcome::Committed), 1);
+    assert_eq!(observer.count(WriteOutcome::RolledBack), 0);
+    assert_eq!(observer.count(WriteOutcome::Failed), 0);
+    assert_eq!(observer.durations(), 1);
+
+    // Full, Restart, and Truncate modes also execute cleanly outside a transaction.
+    for mode in [
+        crate::CheckpointMode::Full,
+        crate::CheckpointMode::Restart,
+        crate::CheckpointMode::Truncate,
+    ] {
+        let report = bounded(db.checkpoint(mode)).await.unwrap();
+        assert_eq!(report.busy, 0);
+        assert!(report.log_frames >= 0);
+        assert!(report.checkpointed_frames >= 0);
+    }
+    assert_eq!(observer.durations(), 1);
+
+    // Full queue rejects checkpoint with Unavailable.
+    let _full = db.mutations().fill_queue().await;
+    assert!(matches!(
+        bounded(db.checkpoint(crate::CheckpointMode::Passive)).await,
+        Err(WriteError::Unavailable)
+    ));
+    drop(_full);
+
+    // Writer stays healthy for subsequent writes, then rejects checkpoint once closed.
+    bounded(execute(&db, "INSERT INTO items VALUES (2)"))
+        .await
+        .unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM items").await, 2);
+
+    close(writer).await;
+    assert!(matches!(
+        bounded(db.checkpoint(crate::CheckpointMode::Passive)).await,
+        Err(WriteError::Unavailable)
+    ));
 }

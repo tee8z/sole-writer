@@ -86,6 +86,41 @@ pub fn is_sqlite_busy(error: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED))
 }
 
+/// SQLite WAL checkpoint mode for [`Database::checkpoint`] and [`MutationSender::checkpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Checkpoint as many frames as possible without waiting for readers or writers.
+    Passive,
+    /// Wait for writers and readers, then checkpoint all frames.
+    Full,
+    /// Like [`Self::Full`], and wait for readers so the next writer restarts the WAL from frame 0.
+    Restart,
+    /// Like [`Self::Restart`], and truncate the WAL file to zero bytes.
+    Truncate,
+}
+
+impl CheckpointMode {
+    pub(crate) const fn pragma_sql(self) -> &'static str {
+        match self {
+            Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+            Self::Full => "PRAGMA wal_checkpoint(FULL)",
+            Self::Restart => "PRAGMA wal_checkpoint(RESTART)",
+            Self::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+        }
+    }
+}
+
+/// Raw row returned by SQLite's `PRAGMA wal_checkpoint(...)`: `(busy, log, checkpointed)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpoint {
+    /// `0` if the checkpoint completed without being blocked, `1` if blocked by another connection.
+    pub busy: i64,
+    /// Total number of frames in the WAL file (`-1` if the database is not in WAL mode).
+    pub log_frames: i64,
+    /// Total number of checkpointed frames in the WAL file (`-1` if not in WAL mode).
+    pub checkpointed_frames: i64,
+}
+
 /// How an admitted or rejected write ended, for [`WriterObserver`] telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -483,6 +518,15 @@ impl Database {
             + 'static,
     {
         self.mutations.write(apply).await
+    }
+
+    /// Run `PRAGMA wal_checkpoint(...)` on the sole writer's connection outside any transaction.
+    ///
+    /// Because write commands execute inside `BEGIN IMMEDIATE` transactions, `PRAGMA wal_checkpoint`
+    /// cannot run inside [`Self::write`]. This serializes the checkpoint on the writer queue between
+    /// transactions without emitting transaction outcome or duration telemetry to [`WriterObserver`].
+    pub async fn checkpoint(&self, mode: CheckpointMode) -> Result<WalCheckpoint, WriteError> {
+        self.mutations.checkpoint(mode).await
     }
 
     /// Readiness ping on the readiness connection, which no request shares.
