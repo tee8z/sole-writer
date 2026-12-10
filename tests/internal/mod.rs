@@ -800,3 +800,228 @@ async fn database_write_closure_runs_store_writes_with_rollback_and_clock() {
 
     close(writer).await;
 }
+
+#[tokio::test]
+async fn read_then_write_waits_for_external_write_lock_via_begin_immediate() {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("immediate.db");
+    let (db, writer) = Database::open(
+        OpenOptions::new(&path, 4).lock_wait(Duration::from_secs(2)),
+        async |conn| {
+            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        },
+        Arc::new(NoopObserver),
+    )
+    .await
+    .unwrap();
+
+    // Another connection holds SQLite's write lock (like a Litestream checkpoint or peer process).
+    let mut external = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&path)
+            .busy_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    let mut ext_tx = external.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO items VALUES (1)")
+        .execute(&mut *ext_tx)
+        .await
+        .unwrap();
+
+    // A read-then-write transaction under deferred `BEGIN` would read the old snapshot and
+    // immediately fail with `SQLITE_BUSY_SNAPSHOT` on INSERT instead of waiting out `lock_wait`.
+    // With `BEGIN IMMEDIATE`, it waits until `ext_tx` commits, then sees row 1 and inserts row 2.
+    let writer_call = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.write::<i64, WriteError, _>(move |conn, _| {
+                Box::pin(async move {
+                    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    sqlx::query("INSERT INTO items VALUES (2)")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(existing)
+                })
+            })
+            .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ext_tx.commit().await.unwrap();
+
+    let seen_before_insert = bounded(writer_call).await.unwrap().unwrap();
+    assert_eq!(
+        seen_before_insert, 1,
+        "BEGIN IMMEDIATE should wait for the external commit before reading"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM items").await, 2);
+
+    external.close().await.unwrap();
+    close(writer).await;
+}
+
+#[tokio::test]
+async fn external_write_lock_exceeding_lock_wait_returns_busy_and_keeps_writer_alive() {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("busy-survives.db");
+    let observer = Arc::new(TestObserver::default());
+    let (db, writer) = Database::open(
+        OpenOptions::new(&path, 4).lock_wait(Duration::from_millis(80)),
+        async |conn| {
+            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        },
+        observer.clone(),
+    )
+    .await
+    .unwrap();
+
+    let mut external = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&path)
+            .busy_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    let mut ext_tx = external.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("INSERT INTO items VALUES (1)")
+        .execute(&mut *ext_tx)
+        .await
+        .unwrap();
+
+    let busy = bounded(execute(&db, "INSERT INTO items VALUES (2)")).await;
+    assert!(
+        matches!(&busy, Err(WriteError::Database(err)) if crate::is_sqlite_busy(err)),
+        "expected SQLITE_BUSY error, got: {busy:?}"
+    );
+    assert_eq!(observer.count(WriteOutcome::Failed), 1);
+    assert!(!db.mutations().is_closed());
+
+    // Once the external lock releases, the writer is still running and accepts further writes.
+    ext_tx.commit().await.unwrap();
+    assert_eq!(
+        bounded(execute(&db, "INSERT INTO items VALUES (2)"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM items").await, 2);
+
+    external.close().await.unwrap();
+    close(writer).await;
+}
+
+#[test]
+fn is_sqlite_busy_matches_busy_and_locked_including_extended_codes() {
+    use std::borrow::Cow;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct FakeDbError(Option<&'static str>);
+
+    impl fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake sqlite error {:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "fake"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            self.0.map(Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    let db_err = |code| sqlx::Error::Database(Box::new(FakeDbError(code)));
+
+    for busy_code in ["5", "6", "261", "262", "517"] {
+        assert!(
+            crate::is_sqlite_busy(&db_err(Some(busy_code))),
+            "code {busy_code} should be busy"
+        );
+    }
+    for non_busy_code in [
+        None,
+        Some(""),
+        Some("abc"),
+        Some("1"),
+        Some("19"),
+        Some("256"),
+    ] {
+        assert!(
+            !crate::is_sqlite_busy(&db_err(non_busy_code)),
+            "code {non_busy_code:?} should not be busy"
+        );
+    }
+    assert!(!crate::is_sqlite_busy(&sqlx::Error::RowNotFound));
+}
+
+#[tokio::test]
+async fn mutation_sender_is_closed_tracks_shutdown_and_writer_exit() {
+    // Path 1: normal shutdown cancels admission while the writer is still draining.
+    let tmp = TempDir::new().unwrap();
+    let (db, writer, _) = open_db(&tmp.path().join("closed-shutdown.db"), 4).await;
+    assert!(!db.mutations().is_closed());
+    db.stop_readiness();
+    assert!(
+        !db.mutations().is_closed(),
+        "stopping readiness must not close write admission"
+    );
+    let (running, release) = db.mutations().hold();
+    bounded(running).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let mut run = Box::pin(writer.run(shutdown.clone()));
+    assert!(poll!(&mut run).is_pending());
+    shutdown.cancel();
+    assert!(poll!(&mut run).is_pending());
+    assert!(
+        db.mutations().is_closed(),
+        "admission token closed while writer drains"
+    );
+    release.send(()).unwrap();
+    bounded(run).await.unwrap();
+    assert!(db.mutations().is_closed());
+
+    // Path 2: writer task exits without cancelling admission (`queue.is_closed()`).
+    let (db2, writer2, _) = open_db(&tmp.path().join("closed-abort.db"), 4).await;
+    assert!(!db2.mutations().is_closed());
+    writer2.abort_for_test().await;
+    assert!(
+        db2.mutations().is_closed(),
+        "dropped writer receiver closes the queue"
+    );
+}

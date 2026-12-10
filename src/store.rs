@@ -148,6 +148,14 @@ impl MutationSender {
         self.clock.now()
     }
 
+    /// Whether write admission has closed because shutdown began or the writer task exited.
+    ///
+    /// Callers retrying [`WriteError::Unavailable`] can check this to distinguish transient
+    /// queue-full backpressure (`false`) from a stopped writer (`true`).
+    pub fn is_closed(&self) -> bool {
+        self.closed.is_cancelled() || self.queue.is_closed()
+    }
+
     /// The durable queue producer when the database was opened with [`crate::Database::open_durable`].
     #[cfg(feature = "durable")]
     pub fn try_durable(&self) -> Option<&Producer> {

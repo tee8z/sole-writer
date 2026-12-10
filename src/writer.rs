@@ -387,11 +387,15 @@ impl TestMutation {
     }
 }
 
-/// Run `apply` in one transaction on the writer's connection, then reply. This
-/// is the only place that begins, commits or rolls back. It commits on `Ok`
-/// and rolls back on `Err`; the outcome is recorded before the caller hears
-/// it. Returns `Err` only when begin, commit or rollback failed, which leaves
-/// the connection unusable and stops the writer.
+/// Run `apply` in one `BEGIN IMMEDIATE` transaction on the writer's connection, then reply.
+/// This is the only place that begins, commits or rolls back.
+///
+/// Using `BEGIN IMMEDIATE` acquires SQLite's write lock up front so read-then-write
+/// transactions wait out `lock_wait` when another process (such as Litestream or a blue/green
+/// peer) holds a lock, instead of failing immediately with `SQLITE_BUSY_SNAPSHOT` on the first
+/// write. It commits on `Ok` and rolls back on `Err`; the outcome is recorded before the caller
+/// hears it. Returns `Err` only when begin (for a non-busy fault), commit, or rollback failed,
+/// which leaves the connection unusable and stops the writer.
 pub async fn transact<T, E>(
     cx: &mut WriterContext<'_>,
     respond_to: oneshot::Sender<Result<T, E>>,
@@ -400,13 +404,14 @@ pub async fn transact<T, E>(
 where
     E: From<sqlx::Error>,
 {
-    let mut transaction = match cx.connection.begin().await {
+    let mut transaction = match cx.connection.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(error) => {
+            let busy = crate::is_sqlite_busy(&error);
             let fault = anyhow!("begin a write transaction: {error}");
             cx.record.finish(WriteOutcome::Failed);
             cx.record.reply(respond_to, Err(E::from(error)), false);
-            return Err(fault);
+            return if busy { Ok(()) } else { Err(fault) };
         }
     };
     let applied = apply(&mut *transaction).await;
