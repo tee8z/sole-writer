@@ -72,6 +72,20 @@ where
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 
+/// Whether SQLite refused a statement because another connection held a lock it needed:
+/// `SQLITE_BUSY` or `SQLITE_LOCKED`, including their extended codes.
+pub fn is_sqlite_busy(error: &sqlx::Error) -> bool {
+    const SQLITE_BUSY: i32 = 5;
+    const SQLITE_LOCKED: i32 = 6;
+    let sqlx::Error::Database(error) = error else {
+        return false;
+    };
+    error
+        .code()
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED))
+}
+
 /// How an admitted or rejected write ended, for [`WriterObserver`] telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
