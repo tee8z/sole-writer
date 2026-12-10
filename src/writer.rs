@@ -106,6 +106,28 @@ impl WriterContext<'_> {
         self.clock.now()
     }
 
+    /// Run `PRAGMA wal_checkpoint(...)` directly on the writer's connection outside any transaction.
+    pub(crate) async fn checkpoint(
+        &mut self,
+        mode: crate::CheckpointMode,
+    ) -> Result<crate::WalCheckpoint, sqlx::Error> {
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            sqlx::query_as(mode.pragma_sql())
+                .fetch_one(&mut *self.connection)
+                .await?;
+        Ok(crate::WalCheckpoint {
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Release the active-command guard before replying so the observer sees queue depth drop
+    /// before the caller observes the reply, without emitting transaction outcome/duration metrics.
+    pub(crate) fn drop_active(&mut self) {
+        self.record.active.take();
+    }
+
     /// The durable queue's append owner. Only a journaled command uses it.
     #[cfg(feature = "durable")]
     pub(crate) fn appender(&self) -> &mpsc::Sender<durable::Message> {
