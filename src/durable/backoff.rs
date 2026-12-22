@@ -4,15 +4,23 @@ use std::time::Duration;
 use rand::Rng;
 
 #[derive(Debug, Clone)]
-pub(super) struct Backoff {
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) struct Backoff {
     base: Duration,
     cap: Duration,
     attempt: u32,
     max_attempts: u32,
 }
 
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
 impl Backoff {
-    pub(super) fn new(base: Duration, cap: Duration, max_attempts: u32) -> Self {
+    pub(crate) fn new(base: Duration, cap: Duration, max_attempts: u32) -> Self {
         Self {
             base,
             cap,
@@ -21,7 +29,7 @@ impl Backoff {
         }
     }
 
-    pub(super) fn can_retry(&self) -> bool {
+    pub(crate) fn can_retry(&self) -> bool {
         self.attempt < self.max_attempts
     }
 
@@ -30,7 +38,7 @@ impl Backoff {
         self.base.saturating_mul(factor).min(self.cap)
     }
 
-    pub(super) fn next_delay(&mut self) -> Duration {
+    pub(crate) fn next_delay(&mut self) -> Duration {
         let ceiling = self.ceiling();
         self.attempt = self.attempt.saturating_add(1);
         if ceiling.is_zero() {

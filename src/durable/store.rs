@@ -1,25 +1,10 @@
 //! Journal identity and completion are checked on the application's existing SQLite writer.
 use sqlx::{Row, SqliteConnection, SqlitePool};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Entry, Operation, Outcome, Receipt, State};
+use super::{rfc3339, Entry, Operation, Outcome, Receipt, State};
 use crate::WriteError;
-
-/// SQLite DDL for the receipt table required by the `durable` command queue.
-pub const RECEIPTS_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS write_operation_receipts (
-    operation_id TEXT PRIMARY KEY,
-    queue TEXT NOT NULL,
-    payload_hash BLOB NOT NULL CHECK (length(payload_hash) = 32),
-    state TEXT NOT NULL CHECK (state IN ('succeeded', 'rejected')),
-    error_code TEXT,
-    completed_at TEXT NOT NULL
-) STRICT;";
-
-pub(super) fn rfc3339(t: OffsetDateTime) -> String {
-    t.format(&Rfc3339).expect("in-range year")
-}
 
 pub(super) async fn receipt(
     pool: &SqlitePool,

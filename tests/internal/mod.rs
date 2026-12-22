@@ -1106,3 +1106,38 @@ async fn checkpoint_runs_outside_transactions_without_polluting_tx_metrics() {
         Err(WriteError::Unavailable)
     ));
 }
+
+#[tokio::test]
+async fn drop_active_releases_observer_guard_before_command_reply() {
+    struct DropActiveCheck {
+        observer: Arc<TestObserver>,
+        respond_to: oneshot::Sender<Result<i64, WriteError>>,
+    }
+
+    impl crate::WriteCommand for DropActiveCheck {
+        fn apply<'a>(self: Box<Self>, cx: &'a mut crate::WriterContext<'_>) -> crate::Applied<'a> {
+            Box::pin(async move {
+                assert_eq!(self.observer.active(), 1);
+                cx.drop_active();
+                let active_after = self.observer.active();
+                let _ = self.respond_to.send(Ok(active_after));
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (db, writer, observer) = open_db(&tmp.path().join("drop-active.db"), 2).await;
+    let active_before_return = bounded(db.mutations().send::<_, _, WriteError, _>(
+        |respond_to| DropActiveCheck {
+            observer: observer.clone(),
+            respond_to,
+        },
+        WriteError::OutcomeUnknown,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(active_before_return, 0);
+    assert_eq!(observer.active(), 0);
+    close(writer).await;
+}

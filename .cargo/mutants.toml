@@ -2,4 +2,5 @@
 exclude_globs = [
     "src/**/fuzzing.rs",
     "tests/**",
+    "src/../tests/**",
 ]

@@ -44,7 +44,7 @@ async fn open_test_db(path: &std::path::Path, capacity: usize) -> Result<(Databa
 
 /// The journal takes its queue's name from the command set; these tests use the kernel's own.
 fn open_journal(database: &std::path::Path) -> anyhow::Result<(journal::Journal, Vec<Entry>)> {
-    journal::Journal::open(database, TEST_QUEUE)
+    Ok(journal::Journal::open(database, TEST_QUEUE)?)
 }
 
 async fn barrier(database: &Database) {

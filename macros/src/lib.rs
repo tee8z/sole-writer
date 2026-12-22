@@ -4,6 +4,7 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
+    ext::IdentExt,
     parse::{Parse, ParseStream},
     parse_macro_input,
     visit_mut::{self, VisitMut},
@@ -84,7 +85,8 @@ impl SelfFieldHoister {
         if let Some((_, local)) = self.hoisted.iter().find(|(existing, _)| existing == field) {
             return Ident::new(&local.to_string(), field.span());
         }
-        let local = format_ident!("__sole_writer_field_{field}", span = field.span());
+        let raw_name = field.unraw();
+        let local = format_ident!("__sole_writer_field_{raw_name}", span = field.span());
         self.hoisted.push((field.clone(), local.clone()));
         local
     }
@@ -129,12 +131,7 @@ fn has_self_receiver(func: &ItemFn) -> bool {
 }
 
 fn expand_write(args: WriteArgs, mut func: ItemFn) -> syn::Result<TokenStream2> {
-    if func.sig.asyncness.is_none() {
-        return Err(syn::Error::new(
-            func.sig.fn_token.span,
-            "#[sole_writer::write] can only be applied to an `async fn`",
-        ));
-    }
+    let is_async = func.sig.asyncness.is_some();
 
     let has_self = has_self_receiver(&func);
     let db_expr: Expr = match args.db {
@@ -181,13 +178,24 @@ fn expand_write(args: WriteArgs, mut func: ItemFn) -> syn::Result<TokenStream2> 
     let vis = &func.vis;
     let sig = &func.sig;
 
+    let call = if is_async {
+        quote! {
+            (#db_expr)
+                .write(move |#conn, #now_pat| ::std::boxed::Box::pin(async move #wrapped_body))
+                .await
+        }
+    } else {
+        quote! {
+            (#db_expr)
+                .write(move |#conn, #now_pat| #wrapped_body)
+        }
+    };
+
     Ok(quote! {
         #(#attrs)*
         #vis #sig {
             #(#hoist_stmts)*
-            (#db_expr)
-                .write(move |#conn, #now_pat| ::std::boxed::Box::pin(async move #wrapped_body))
-                .await
+            #call
         }
     })
 }
@@ -209,15 +217,26 @@ fn is_result_constructor_or_control(expr: &Expr) -> bool {
     }
 }
 
-/// Runs an `async fn` body inside a single transaction on the sole writer without spelling
-/// out a `WriteCommand` enum, `oneshot` channel, `transact(...)`, or `Box::pin`.
+/// Runs an `async fn` (`sqlx`) or synchronous `fn` (`rusqlite`) body inside a single
+/// write on the sole writer without spelling out a `WriteCommand` enum, channel boilerplate,
+/// `transact(...)`, or `Box::pin`.
+///
+/// # Expansion
+///
+/// - On an `async fn` (e.g., `sqlx-sqlite`'s `Database` or `MutationSender`), expands to:
+///   `(<db>).write(move |<conn>, <now>| ::std::boxed::Box::pin(async move { ... })).await`
+/// - On a synchronous `fn` (e.g., `rusqlite::Database`, `rusqlite::MutationSender`, or any
+///   handle exposing `.write(FnOnce(conn, now) -> Result<T, E>)`), expands to:
+///   `(<db>).write(move |<conn>, <now>| { ... })`
 ///
 /// # Syntax
 ///
-/// - `#[sole_writer::write(conn)]` — routes through `self.db`, binding `conn: &mut SqliteConnection`.
-/// - `#[sole_writer::write(conn, now)]` — also binds `now: OffsetDateTime` (the writer's clock).
-/// - `#[sole_writer::write(db = self.writer, conn, now)]` — uses a custom target expression
-///   (`Database` or `MutationSender`); required on free functions without `&self`.
+/// - `#[sole_writer::write(conn)]` — routes through `self.db`, binding `conn`
+///   (`&mut SqliteConnection` for `sqlx`, `&mut rusqlite::Transaction<'_>` for `rusqlite`).
+/// - `#[sole_writer::write(conn, now)]` — also binds `now` (the writer's clock:
+///   `time::OffsetDateTime` for `sqlx`, `std::time::SystemTime` for `rusqlite`).
+/// - `#[sole_writer::write(db = self.writer, conn, now)]` — uses a custom target expression;
+///   required on free functions without `&self`.
 ///
 /// Any `self.<field>` referenced in the body (such as `self.items` or `self.audit`) is
 /// automatically cloned before moving into the sole-writer closure, so methods stay clean
@@ -269,19 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_async_and_free_fn_without_db() {
-        let sync_err = expand(
-            quote!(conn),
-            quote!(
-                fn create(&self) -> Result<(), DbError> {
-                    Ok(())
-                }
-            ),
-        )
-        .unwrap_err();
-        assert!(sync_err.to_string().contains("`async fn`"));
-
-        let free_err = expand(
+    fn rejects_free_fn_without_db() {
+        let async_free_err = expand(
             quote!(conn),
             quote!(
                 async fn create() -> Result<(), DbError> {
@@ -290,7 +298,131 @@ mod tests {
             ),
         )
         .unwrap_err();
-        assert!(free_err.to_string().contains("requires `db = <expr>`"));
+        assert!(async_free_err
+            .to_string()
+            .contains("requires `db = <expr>`"));
+
+        let sync_free_err = expand(
+            quote!(conn),
+            quote!(
+                fn create() -> Result<(), DbError> {
+                    Ok(())
+                }
+            ),
+        )
+        .unwrap_err();
+        assert!(sync_free_err.to_string().contains("requires `db = <expr>`"));
+    }
+
+    #[test]
+    fn expands_sync_fn_with_one_and_two_bindings() {
+        let one = expand(
+            quote!(conn),
+            quote!(
+                fn create(&self) -> Result<(), DbError> {
+                    Ok(())
+                }
+            ),
+        )
+        .unwrap();
+        assert!(one.contains("(self . db) . write (move | conn , _ | { Ok (()) })"));
+        assert!(!one.contains("Box :: pin"));
+        assert!(!one.contains(". await"));
+
+        let two = expand(
+            quote!(conn, now),
+            quote!(
+                fn create(&self) -> Result<(), DbError> {
+                    let _ = (conn, now);
+                    Ok(())
+                }
+            ),
+        )
+        .unwrap();
+        assert!(two.contains("(self . db) . write (move | conn , now |"));
+        assert!(!two.contains("Box :: pin"));
+        assert!(!two.contains(". await"));
+    }
+
+    #[test]
+    fn expands_sync_free_fn_with_custom_db() {
+        let out = expand(
+            quote!(db = db, conn),
+            quote!(
+                fn rename(db: &Db, id: i64) -> Result<(), DbError> {
+                    rename_inner(conn, id)
+                }
+            ),
+        )
+        .unwrap();
+        assert!(out.contains("(db) . write (move | conn , _ | { :: core :: result :: Result :: Ok ((rename_inner (conn , id)) ?) })"));
+        assert!(!out.contains("Box :: pin"));
+        assert!(!out.contains(". await"));
+    }
+
+    #[test]
+    fn hoists_self_fields_and_wraps_single_expr_on_sync_fn() {
+        let hoisted = expand(
+            quote!(db = self.writer, conn, now),
+            quote!(
+                fn run(&self) -> Result<(), DbError> {
+                    struct Helper;
+                    impl Helper {
+                        fn inner(&self) {
+                            let _ = self.items;
+                        }
+                    }
+                    self.items.first(conn, now)?;
+                    self.items.second(conn)?;
+                    Ok(())
+                }
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            hoisted.matches("let __sole_writer_field_items =").count(),
+            1
+        );
+        assert!(hoisted.contains("let _ = self . items ;"));
+        assert!(hoisted.contains("(self . writer) . write (move | conn , now |"));
+        assert!(hoisted.contains("__sole_writer_field_items . first"));
+        assert!(hoisted.contains("__sole_writer_field_items . second"));
+        assert!(!hoisted.contains("Box :: pin"));
+        assert!(!hoisted.contains(". await"));
+
+        let wrapped = expand(
+            quote!(conn),
+            quote!(
+                fn rename(&self) -> Result<(), DbError> {
+                    self.items.rename(conn)
+                }
+            ),
+        )
+        .unwrap();
+        assert!(wrapped.contains("let __sole_writer_field_items ="));
+        assert!(wrapped.contains("Result :: Ok ((__sole_writer_field_items . rename (conn)) ?)"));
+        assert!(!wrapped.contains("Box :: pin"));
+        assert!(!wrapped.contains(". await"));
+
+        for body in [
+            quote!(Ok(())),
+            quote!(Err(DbError::Oops)),
+            quote!(return Ok(())),
+        ] {
+            let direct = expand(
+                quote!(conn),
+                quote!(
+                    fn f(&self) -> Result<(), DbError> {
+                        #body
+                    }
+                ),
+            )
+            .unwrap();
+            assert!(
+                !direct.contains("Result :: Ok (("),
+                "should not double-wrap sync `{body}`: {direct}"
+            );
+        }
     }
 
     #[test]
@@ -316,6 +448,8 @@ mod tests {
         assert!(out.contains("let _ = self . items ;"));
         assert!(out.contains("__sole_writer_field_items . first"));
         assert!(out.contains("__sole_writer_field_items . second"));
+        assert!(out.contains(":: std :: boxed :: Box :: pin (async move"));
+        assert!(out.contains(". await"));
     }
 
     #[test]
@@ -362,5 +496,21 @@ mod tests {
         )
         .unwrap();
         assert!(indirect.contains("Result :: Ok (("));
+    }
+
+    #[test]
+    fn hoists_raw_identifier_fields_cleanly() {
+        let out = expand(
+            quote!(conn),
+            quote!(
+                fn create(&self) -> Result<(), DbError> {
+                    self.r#type.insert(conn)
+                }
+            ),
+        )
+        .unwrap();
+        assert!(out.contains("let __sole_writer_field_type ="));
+        assert!(out.contains("self . r#type"));
+        assert!(out.contains("__sole_writer_field_type . insert"));
     }
 }

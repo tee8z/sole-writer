@@ -5,17 +5,16 @@ resolver = "2"
 
 [package]
 name = "sole-writer"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-description = "SQLite sole-writer kernel for Rust (sqlx + tokio): one writer task behind bounded admission, enforced read-only pool, and optional durable command journal"
+description = "Zero-dependency sole-writer kernel for Rust with bounded admission, FIFO serialization, and optional SQLite backends (sqlx + tokio, rusqlite)"
 readme = "README.md"
-homepage = "https://github.com/tee8z/sole-writer"
 repository = "https://github.com/tee8z/sole-writer"
 documentation = "https://docs.rs/sole-writer"
-keywords = ["sqlite", "sqlx", "tokio", "wal", "queue"]
-categories = ["database", "asynchronous"]
+keywords = ["sqlite", "rusqlite", "sqlx", "tokio", "queue"]
+categories = ["concurrency", "database", "asynchronous"]
 exclude = [
     ".cargo/",
     ".github/",
@@ -29,24 +28,48 @@ exclude = [
 all-features = true
 
 [features]
-default = ["macros"]
-# Attribute macro `#[sole_writer::write(conn, now)]` to route async methods through the sole writer.
+# Default preserves the v0.2 async SQLite experience (`sqlx` + `tokio` + `#[sole_writer::write]`).
+# Use `default-features = false` for the zero-dependency generic core.
+default = ["sqlx-sqlite", "macros"]
+# Async SQLite backend (`Database`, `ReadOnlyDatabase`, `MutationSender`, `Writer`, `transact`).
+sqlx-sqlite = [
+    "dep:anyhow",
+    "dep:futures",
+    "dep:sqlx",
+    "dep:thiserror",
+    "dep:time",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+# Synchronous SQLite backend built on `rusqlite` and the zero-dependency core (`sole_writer::rusqlite`).
+rusqlite = ["dep:rusqlite"]
+# Convenience feature: `rusqlite` with bundled libsqlite3 (no system libsqlite3 required).
+rusqlite-bundled = ["rusqlite", "rusqlite/bundled"]
+# Attribute macro `#[sole_writer::write(conn, now)]` for both async (`sqlx`) and sync (`rusqlite`) methods.
 macros = ["dep:sole-writer-macros"]
-# File-backed durable command journal with idempotent receipts (`write_operation_receipts`).
-durable = ["dep:libc", "dep:rand", "dep:serde", "dep:sha2", "dep:uuid"]
+# File-backed durable command journal with idempotent receipts (Unix-only journal files).
+# Works standalone on `core` (`durable::generic`), with `rusqlite` (`rusqlite::Database::open_durable`),
+# or with `sqlx-sqlite` (`Database::open_durable`).
+durable = ["dep:libc", "dep:rand", "dep:serde", "dep:sha2", "dep:time", "dep:uuid"]
 # Write-fault injection seams for callers' integration tests; enable via [dev-dependencies] only.
 test-support = []
 
 [dependencies]
-sole-writer-macros = { version = "0.2.4", path = "macros", optional = true }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
-tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-futures = "0.3"
-time = { version = "0.3", features = ["formatting"] }
-anyhow = "1"
-thiserror = "2"
-tracing = "0.1"
+sole-writer-macros = { version = "0.3.0", path = "macros", optional = true }
+
+# Optional dependencies used only when `rusqlite` is enabled.
+rusqlite = { version = "0.43", default-features = false, optional = true }
+
+# Optional dependencies used only when `sqlx-sqlite` is enabled.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
+tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
+futures = { version = "0.3", optional = true }
+time = { version = "0.3", features = ["formatting"], optional = true }
+anyhow = { version = "1", optional = true }
+thiserror = { version = "2", optional = true }
+tracing = { version = "0.1", optional = true }
 
 # Optional dependencies used only when `durable` is enabled.
 serde = { version = "1", features = ["derive"], optional = true }

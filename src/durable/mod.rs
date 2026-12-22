@@ -1,77 +1,228 @@
-//! Durable business commands use the existing bounded queue and sole SQLite writer.
+//! Crash-safe, file-backed durable command journal (`SOLEWQ01`) with idempotent receipts.
 //!
-//! A journaled command outlives the process, and replay decodes one before any domain service
-//! exists, so this module carries each command as an opaque payload. The application's
-//! [`Commands`] reads it, and [`crate::Database::open_durable`] injects that command set. What
-//! stays here is the operation identity, the journal, the retries, and the receipt.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+//! A journaled command outlives the process, and startup replay decodes uncompacted records before
+//! higher-level domain services exist, so the kernel carries each command as an opaque byte payload
+//! and delegates decoding to the application's command codec. What stays here is the operation
+//! identity (`Uuid`), private `O_NOFOLLOW` journal storage, bounded backpressure, retry policy,
+//! compaction, and persisted receipts.
+//!
+//! This module works across all three layers of `sole-writer`:
+//! - **Generic core ([`generic`])** — works with *any* [`crate::SoleWriter<T>`] resource (`redb`,
+//!   LMDB, DuckDB, custom transactional file stores, or in-memory state machines) under
+//!   `--no-default-features --features durable` with zero SQLite, Tokio, or `sqlx` dependencies.
+//!   Implement [`generic::ReceiptReader`], [`generic::DurableCommands`], and
+//!   [`generic::DurableExecutor`], then start with [`generic::open`] or [`generic::open_simple`].
+//! - **Synchronous SQLite (`sole_writer::rusqlite::durable`)** — built directly on [`generic`]
+//!   via `rusqlite::Database::open_durable`, sharing the exact same `SOLEWQ01` binary journal and
+//!   [`RECEIPTS_TABLE_SQL`] schema as `sqlx-sqlite`.
+//! - **Async SQLite (`sqlx-sqlite`)** — `Database::open_durable` with `durable::Commands`,
+//!   `durable::Operation`, and `db.mutations().durable()`.
+use std::{
+    borrow::Cow,
+    fmt,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
+#[cfg(feature = "sqlx-sqlite")]
+use std::{collections::HashMap, sync::Arc};
+
+#[cfg(feature = "sqlx-sqlite")]
 use anyhow::{anyhow, ensure, Context, Result};
+#[cfg(feature = "sqlx-sqlite")]
 use futures::future::BoxFuture;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "sqlx-sqlite")]
 use sqlx::{SqliteConnection, SqlitePool};
-use time::OffsetDateTime;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+#[cfg(feature = "sqlx-sqlite")]
 use tokio::sync::{mpsc, oneshot};
+#[cfg(feature = "sqlx-sqlite")]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(feature = "sqlx-sqlite")]
 use crate::{
     store::{ActiveGuard, Admitted, Applied, WriteCommand},
     writer::{transact, WriterContext},
     WriteError, WriterObserver,
 };
 
-mod backoff;
-mod journal;
+pub(crate) mod backoff;
+pub mod generic;
+pub(crate) mod journal;
+#[cfg(feature = "sqlx-sqlite")]
 mod store;
 
-pub use store::RECEIPTS_TABLE_SQL;
-
+#[cfg(feature = "sqlx-sqlite")]
 use backoff::Backoff;
 
 /// The journal codec's fuzz-only adapters, and the replay the `durable_journal` target reads.
 #[cfg(fuzzing)]
 pub mod fuzzing;
 
+/// SQLite DDL for the receipt table required by the `durable` command queue.
+pub const RECEIPTS_TABLE_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS write_operation_receipts (
+    operation_id TEXT PRIMARY KEY,
+    queue TEXT NOT NULL,
+    payload_hash BLOB NOT NULL CHECK (length(payload_hash) = 32),
+    state TEXT NOT NULL CHECK (state IN ('succeeded', 'rejected')),
+    error_code TEXT,
+    completed_at TEXT NOT NULL
+) STRICT;";
+
 /// The largest payload one journal record carries, which also bounds what a submission holds
 /// in memory. The application's command codec keeps inside it.
 pub const MAX_PAYLOAD: usize = 8192;
 /// Retries of a failed receipt read in the append owner, after the first attempt. When they run
 /// out, that submission gets [`SubmitError::Storage`] and the owner serves the next one.
-const READ_RETRIES: u32 = 2;
-const READ_RETRY_BASE: Duration = Duration::from_millis(100);
-const READ_RETRY_CAP: Duration = Duration::from_secs(1);
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) const READ_RETRIES: u32 = 2;
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) const READ_RETRY_BASE: Duration = Duration::from_millis(100);
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) const READ_RETRY_CAP: Duration = Duration::from_secs(1);
+
+/// Attempts a journaled operation gets in its writer turn. Each failed attempt rolled back, so
+/// the next starts from the same state; after the last, the operation is rejected.
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) const ATTEMPTS: u32 = 3;
+
+/// The receipt code of an operation whose every attempt rolled back.
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) const FAILED: &str = "failed";
+
+/// Error returned by the durable journal codec, filesystem layout, or rollback guard.
+#[derive(Debug)]
+pub struct DurableError {
+    message: Cow<'static, str>,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl DurableError {
+    pub(crate) fn msg(message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub(crate) fn with_source(
+        message: impl Into<Cow<'static, str>>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+impl fmt::Display for DurableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.source {
+            Some(source) => write!(f, "{}: {source}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for DurableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|err| err as _)
+    }
+}
+
+impl From<std::io::Error> for DurableError {
+    fn from(error: std::io::Error) -> Self {
+        Self::with_source("durable journal I/O error", error)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).expect("in-range year")
+}
+
+#[allow(dead_code)]
+pub(crate) fn rfc3339_system_time(t: SystemTime) -> String {
+    rfc3339(OffsetDateTime::from(t))
+}
 
 /// The private directory this database's queue files live in.
-pub(crate) fn queue_directory(database: &std::path::Path) -> Result<std::path::PathBuf> {
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+pub(crate) fn queue_directory(database: &Path) -> std::result::Result<PathBuf, DurableError> {
     let mut name = database
         .file_name()
-        .context("database file name")?
+        .ok_or_else(|| DurableError::msg("database file name"))?
         .to_os_string();
     name.push(".queues");
     Ok(database.with_file_name(name))
 }
 
+/// Refuse a schema rollback while any journal in this database's queue directory still holds
+/// bytes (synchronous version for non-async callers and the `rusqlite` backend).
+#[allow(dead_code)]
+pub(crate) fn ensure_rollback_safe_sync(database: &Path) -> std::result::Result<(), DurableError> {
+    let journals = match std::fs::read_dir(queue_directory(database)?) {
+        Ok(journals) => journals,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for journal in journals {
+        let journal = journal?;
+        let path = journal.path();
+        if path.extension().is_some_and(|extension| extension == "wal")
+            && journal.metadata()?.len() != 0
+        {
+            return Err(DurableError::msg(
+                "drain durable queue journals before rolling back durable receipt schema",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The private directory this database's queue files live in, exposed as a test seam for
 /// rollback-safety tests in downstream crates.
-#[cfg(any(test, feature = "test-support"))]
-pub fn directory(database: &std::path::Path) -> Result<std::path::PathBuf> {
-    queue_directory(database)
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
+pub fn directory(database: &Path) -> Result<PathBuf> {
+    Ok(queue_directory(database)?)
 }
 
 /// The journal file `queue` appends to under this database. A seam callers' tests need, to
 /// read a record back without spelling the kernel's file layout themselves; no production caller
 /// names a queue's file.
-#[cfg(any(test, feature = "test-support"))]
-pub fn journal_path(database: &std::path::Path, queue: &str) -> Result<std::path::PathBuf> {
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
+pub fn journal_path(database: &Path, queue: &str) -> Result<PathBuf> {
     Ok(queue_directory(database)?.join(format!("{queue}.wal")))
 }
 
 /// Refuse a schema rollback while any journal in this database's queue directory still holds
 /// bytes. The kernel names no queue, so the guard asks the directory rather than one file:
 /// every `<queue>.wal` an application has opened here is checked.
-pub async fn ensure_rollback_safe(database: &std::path::Path) -> Result<()> {
+#[cfg(feature = "sqlx-sqlite")]
+pub async fn ensure_rollback_safe(database: &Path) -> Result<()> {
     let mut journals = match tokio::fs::read_dir(queue_directory(database)?).await {
         Ok(journals) => journals,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -92,6 +243,7 @@ pub async fn ensure_rollback_safe(database: &std::path::Path) -> Result<()> {
 /// The journaled commands this application accepts. Replay decodes a journal record before any
 /// domain service exists, so this kernel carries every payload opaquely and the application
 /// injects its own command set at [`crate::Database::open_durable`].
+#[cfg(feature = "sqlx-sqlite")]
 pub trait Commands: Send + Sync + 'static {
     /// The name this command set's queue is stored under: its journal files are `<queue>.wal`,
     /// `<queue>.lock` and `<queue>.next` in the database's `.queues` directory, and every
@@ -107,6 +259,7 @@ pub trait Commands: Send + Sync + 'static {
 
 /// One decoded journaled operation. The writer retries an attempt that rolled back, so applying
 /// borrows the operation instead of consuming it, and a borrow lives across the writer's awaits.
+#[cfg(feature = "sqlx-sqlite")]
 pub trait Operation: Send + Sync {
     /// Apply this operation on `conn`, at the writer's `now`. `Err` rolls the attempt back; the
     /// kernel decides whether another attempt follows and records the receipt either way.
@@ -116,6 +269,7 @@ pub trait Operation: Send + Sync {
 /// What applying one journaled operation returns. The kernel awaits it inside the writer's
 /// transaction, so the application has to name a boxed future: that is the type erasure this
 /// boundary requires, as [`WriteCommand`] already does.
+#[cfg(feature = "sqlx-sqlite")]
 pub type Replayed<'a> = BoxFuture<'a, std::result::Result<Outcome, WriteError>>;
 
 /// What applying a journaled operation decided, which its receipt records.
@@ -128,19 +282,28 @@ pub enum Outcome {
 }
 
 #[derive(Clone)]
+#[cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
 pub(crate) struct Entry {
-    pub(super) id: Uuid,
-    sequence: u64,
+    pub(crate) id: Uuid,
+    pub(crate) sequence: u64,
     // Sequence, not wall time, determines replay order.
-    written_at_micros: i64,
-    payload: Vec<u8>,
+    pub(crate) written_at_micros: i64,
+    pub(crate) payload: Vec<u8>,
 }
 
 impl Entry {
-    fn hash(&self) -> [u8; 32] {
+    #[cfg_attr(
+        not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+        allow(dead_code)
+    )]
+    pub(crate) fn hash(&self) -> [u8; 32] {
         Sha256::digest(&self.payload).into()
     }
 
+    #[cfg(feature = "sqlx-sqlite")]
     fn admitted(
         self,
         observer: &Arc<dyn WriterObserver>,
@@ -160,6 +323,7 @@ impl Entry {
 }
 
 /// One journal entry on its way to the writer, with the command set that decodes it.
+#[cfg(feature = "sqlx-sqlite")]
 struct Journaled {
     entry: Entry,
     commands: Arc<dyn Commands>,
@@ -167,6 +331,7 @@ struct Journaled {
 
 /// A journaled entry reaches the writer as any other command does, so the writer's
 /// dispatch stays free of durable's own handles: [`WriterContext`] carries them.
+#[cfg(feature = "sqlx-sqlite")]
 impl WriteCommand for Journaled {
     fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
         Box::pin(execute(cx, *self))
@@ -193,28 +358,40 @@ pub struct Receipt {
     pub error_code: Option<String>,
 }
 
-/// Errors returned when submitting a command to the durable journal ([`Producer::submit`]).
-#[derive(Debug, thiserror::Error)]
+/// Errors returned when submitting a command to the durable journal (`Producer::submit`).
+#[derive(Debug)]
 pub enum SubmitError {
     /// Rejected before persisting to the journal because the write queue, appender inbox, or
     /// journal disk quota is full, or shutdown has begun. Nothing was journaled; safe to retry.
-    #[error("write queue unavailable")]
     Full,
     /// The operation ID already exists in the journal or `write_operation_receipts` with a
     /// different payload hash (map to HTTP `409 Conflict`).
-    #[error("operation ID was already used for different command data")]
     Conflict,
-    /// The operation ID is nil, the payload exceeds [`MAX_PAYLOAD`], or [`Commands::decode`]
+    /// The operation ID is nil, the payload exceeds [`MAX_PAYLOAD`], or `Commands::decode`
     /// rejected the payload before journaling.
-    #[error("invalid durable operation")]
     Invalid,
     /// Persisting or checking the durable journal/receipts failed. If an append may have
-    /// completed before acknowledgment, query [`Producer::status`] or retry with the same
+    /// completed before acknowledgment, query `Producer::status` or retry with the same
     /// operation ID rather than minting a new one.
-    #[error("durable queue unavailable")]
     Storage,
 }
 
+impl fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("write queue unavailable"),
+            Self::Conflict => {
+                f.write_str("operation ID was already used for different command data")
+            }
+            Self::Invalid => f.write_str("invalid durable operation"),
+            Self::Storage => f.write_str("durable queue unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+#[cfg(feature = "sqlx-sqlite")]
 pub(crate) enum Message {
     Submit {
         id: Uuid,
@@ -229,8 +406,10 @@ pub(crate) enum Message {
     },
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 type PendingIndex = Arc<std::sync::Mutex<HashMap<Uuid, [u8; 32]>>>;
 
+#[cfg(feature = "sqlx-sqlite")]
 #[derive(Clone)]
 pub struct Producer {
     pub(crate) inbox: mpsc::Sender<Message>,
@@ -241,13 +420,14 @@ pub struct Producer {
     commands: Arc<dyn Commands>,
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 impl Producer {
     pub async fn submit(
         &self,
         id: Uuid,
         payload: Vec<u8>,
     ) -> std::result::Result<Receipt, SubmitError> {
-        if id.is_nil() {
+        if id.is_nil() || payload.len() > MAX_PAYLOAD {
             return Err(SubmitError::Invalid);
         }
         // A payload this release cannot decode must never reach the journal: every later start
@@ -348,6 +528,7 @@ impl Producer {
 }
 
 /// Log why a receipt read failed; the caller only learns that storage was unavailable.
+#[cfg(feature = "sqlx-sqlite")]
 fn unavailable(id: Uuid, error: &sqlx::Error) -> SubmitError {
     tracing::warn!(operation_id = %id, %error, "durable receipt read failed");
     SubmitError::Storage
@@ -357,6 +538,7 @@ fn unavailable(id: Uuid, error: &sqlx::Error) -> SubmitError {
 /// does not decode. Answering from it could accept a second command under a used ID, so the
 /// append owner stops. Every other read error (a saturated or closed read pool, a busy
 /// database, I/O) is transient.
+#[cfg(feature = "sqlx-sqlite")]
 fn corrupt(error: &sqlx::Error) -> bool {
     matches!(
         error,
@@ -367,6 +549,7 @@ fn corrupt(error: &sqlx::Error) -> bool {
     )
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 pub(crate) struct Appender {
     journal: journal::Journal,
     pending: Vec<Entry>,
@@ -378,8 +561,9 @@ pub(crate) struct Appender {
     commands: Arc<dyn Commands>,
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 pub(crate) async fn open(
-    path: &std::path::Path,
+    path: &Path,
     capacity: usize,
     queue: mpsc::Sender<Admitted>,
     closed: CancellationToken,
@@ -444,6 +628,7 @@ pub(crate) async fn open(
     ))
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 impl Appender {
     /// Serve submissions until `stop`, then answer the ones already queued. Err only for faults
     /// that leave the durable state unknown: journal I/O, a poisoned pending index, or a corrupt
@@ -588,17 +773,11 @@ impl Appender {
     }
 }
 
-/// Attempts a journaled operation gets in its writer turn. Each failed attempt rolled back, so
-/// the next starts from the same state; after the last, the operation is rejected.
-const ATTEMPTS: u32 = 3;
-
-/// The receipt code of an operation whose every attempt rolled back.
-const FAILED: &str = "failed";
-
 /// Run one journaled operation on the writer, then let the append owner compact it once its
 /// receipt has committed. Err only when begin, commit, or rollback failed, which is the
 /// writer's contract: an operation that keeps failing is rejected and never stops the writer,
 /// so replaying it at startup cannot hold up every later write.
+#[cfg(feature = "sqlx-sqlite")]
 async fn execute(cx: &mut WriterContext<'_>, journaled: Journaled) -> Result<()> {
     let id = journaled.entry.id;
     if !apply(cx, journaled).await? {
@@ -613,6 +792,7 @@ async fn execute(cx: &mut WriterContext<'_>, journaled: Journaled) -> Result<()>
 /// Apply `entry`, retrying an attempt that rolled back, and reject it with [`FAILED`] once
 /// every attempt has. Returns whether its receipt committed; when even the rejection rolls
 /// back, the journal keeps the entry for the next start.
+#[cfg(feature = "sqlx-sqlite")]
 async fn apply(cx: &mut WriterContext<'_>, journaled: Journaled) -> Result<bool> {
     let Journaled { entry, commands } = journaled;
     let queue = commands.queue();
@@ -650,6 +830,7 @@ async fn apply(cx: &mut WriterContext<'_>, journaled: Journaled) -> Result<bool>
 
 /// One transaction on the writer's connection: Err when the connection is unusable, otherwise
 /// what `apply` returned once its changes committed or rolled back.
+#[cfg(feature = "sqlx-sqlite")]
 async fn transaction(
     cx: &mut WriterContext<'_>,
     apply: impl AsyncFnOnce(&mut SqliteConnection) -> std::result::Result<(), WriteError>,
@@ -663,11 +844,11 @@ async fn transaction(
 /// naming an application command. A payload is opaque bytes, and applying one records those
 /// bytes in `durable_test_applications`: a committed effect a test can count, which fails
 /// while that table is absent, as a command whose every attempt rolls back does.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 struct TestCommands;
 
 /// Test command set for tests that open a database with a durable queue.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 pub fn test_commands() -> Arc<dyn Commands> {
     Arc::new(TestCommands)
 }
@@ -675,20 +856,20 @@ pub fn test_commands() -> Arc<dyn Commands> {
 /// The table [`TestCommands`] records an application in. A test that wants applications to commit
 /// creates it first, and the CHECK lets one make every attempt at an operation roll back, as a
 /// command that always fails does.
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlx-sqlite"))]
 pub(super) const APPLICATIONS: &str =
     "CREATE TABLE durable_test_applications(payload BLOB NOT NULL CHECK(payload <> x'00'))";
 
 /// The one payload [`APPLICATIONS`] refuses, so applying it always rolls back.
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlx-sqlite"))]
 pub(super) const REFUSED: &[u8] = &[0];
 
 /// The queue [`TestCommands`] owns. The kernel names no queue of its own, so its tests name
 /// one here exactly as an application does.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 pub(super) const TEST_QUEUE: &str = "test";
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 impl Commands for TestCommands {
     fn queue(&self) -> &'static str {
         TEST_QUEUE
@@ -700,10 +881,10 @@ impl Commands for TestCommands {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 struct TestOperation(Vec<u8>);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 impl Operation for TestOperation {
     fn apply<'a>(&'a self, conn: &'a mut SqliteConnection, _now: OffsetDateTime) -> Replayed<'a> {
         Box::pin(async move {
@@ -716,6 +897,59 @@ impl Operation for TestOperation {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlx-sqlite"))]
 #[path = "../../tests/internal/durable/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn shared_journal_sync_helpers_and_rollback_guard_work_without_sqlx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        assert!(ensure_rollback_safe_sync(&db).is_ok());
+
+        let (mut journal, entries) = journal::Journal::open(&db, "sync").unwrap();
+        assert!(entries.is_empty());
+        assert!(journal.has_room(16).unwrap());
+
+        let id = Uuid::new_v4();
+        let appended = journal.append_sync(id, b"hello".to_vec()).unwrap();
+        assert_eq!(appended.id, id);
+        assert!(ensure_rollback_safe_sync(&db).is_err());
+
+        journal.compact_sync(&[]).unwrap();
+        assert!(ensure_rollback_safe_sync(&db).is_ok());
+        drop(journal);
+
+        // RFC 3339 formatting for SystemTime matches UNIX_EPOCH.
+        assert_eq!(
+            rfc3339_system_time(std::time::UNIX_EPOCH),
+            "1970-01-01T00:00:00Z"
+        );
+
+        // SubmitError and DurableError Display + Error::source.
+        assert_eq!(SubmitError::Full.to_string(), "write queue unavailable");
+        assert_eq!(
+            SubmitError::Conflict.to_string(),
+            "operation ID was already used for different command data"
+        );
+        assert_eq!(
+            SubmitError::Invalid.to_string(),
+            "invalid durable operation"
+        );
+        assert_eq!(
+            SubmitError::Storage.to_string(),
+            "durable queue unavailable"
+        );
+        let io_err = DurableError::from(std::io::Error::other("disk full"));
+        assert!(io_err.source().is_some());
+        assert!(io_err.to_string().contains("disk full"));
+        let msg_err = DurableError::msg("custom");
+        assert!(msg_err.source().is_none());
+        assert_eq!(msg_err.to_string(), "custom");
+    }
+}
