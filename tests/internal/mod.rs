@@ -403,7 +403,7 @@ async fn abort_for_test_waits_for_writer_task_cancellation_before_returning() {
             hold: None,
             respond_to: tx,
         };
-        assert_eq!(crate::WriteCommand::durable_operation(&cmd), None);
+        assert_eq!(crate::WriteMessage::durable_operation(&cmd), None);
     }
 }
 
@@ -1114,7 +1114,7 @@ async fn drop_active_releases_observer_guard_before_command_reply() {
         respond_to: oneshot::Sender<Result<i64, WriteError>>,
     }
 
-    impl crate::WriteCommand for DropActiveCheck {
+    impl crate::WriteMessage for DropActiveCheck {
         fn apply<'a>(self: Box<Self>, cx: &'a mut crate::WriterContext<'_>) -> crate::Applied<'a> {
             Box::pin(async move {
                 assert_eq!(self.observer.active(), 1);

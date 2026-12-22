@@ -5,38 +5,98 @@
 [![CI](https://github.com/tee8z/sole-writer/actions/workflows/ci.yml/badge.svg)](https://github.com/tee8z/sole-writer/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/sole-writer.svg)](#license)
 
-Zero-dependency sole-writer kernel for Rust with bounded admission, strict FIFO serialization, two first-class SQLite backends (`sqlx` + `tokio`, and `rusqlite`), and an opt-in crash-safe durable command journal across every layer.
+Zero-dependency sole-writer kernel for Rust with bounded admission, strict FIFO serialization, two first-class SQLite backends (`sqlx` + `tokio`, and `rusqlite`), and an opt-in crash-safe durable message journal across every layer.
 
 SQLite — like append-only logs, embedded single-writer stores, and thread-affine `!Sync` handles — only allows one writer at a time. Instead of letting concurrent tasks or threads fight over `SQLITE_BUSY` locks or coarse mutexes, `sole-writer` routes all writes through a single bounded writer while reads run concurrently on an enforced read-only pool.
 
 - **Zero-dependency `SoleWriter<T>` core (`default-features = false`)** — pure `std` dedicated writer thread with bounded FIFO backpressure (`QueueError::Unavailable`), bounded caller wait (`QueueError::OutcomeUnknown`), graceful drain returning `T`, observer hooks, and an async-runtime-agnostic `write_async(...).await` future.
 - **Two first-class SQLite backends** — async `sqlx` + `tokio` (default) and synchronous `rusqlite` (`rusqlite-bundled`, plus zero-dep `write_async` for async callers), both with WAL + `synchronous = FULL`, `PRAGMA foreign_keys = ON`, `BEGIN IMMEDIATE` transactions, enforced read-only pools (`query_only = ON`), isolated health connections, and reader-draining WAL / Litestream shutdown.
 - **Zero-boilerplate `#[sole_writer::write]` macro** — keep all SQL in plain `sqlx` or `rusqlite` store functions and wire them into your DB facade with one attribute on either `async fn` or sync `fn` methods.
-- **Crash-safe `durable` journal across all three layers** — file-backed `SOLEWQ01` command journal with idempotent receipts (`Queued` / `Succeeded` / `Rejected`) that works standalone on any `SoleWriter<T>` (`durable::generic`, zero SQLite/Tokio/sqlx), on `rusqlite` (`rusqlite::Database::open_durable`), and on `sqlx-sqlite` (`Database::open_durable`) — wire-compatible on disk across both SQLite backends.
+- **Crash-safe `durable` journal across all three layers** — file-backed `SOLEWQ01` message journal with idempotent receipts (`Queued` / `Succeeded` / `Rejected`) that works standalone on any `SoleWriter<T>` (`durable::generic`, zero SQLite/Tokio/sqlx), on `rusqlite` (`rusqlite::Database::open_durable`), and on `sqlx-sqlite` (`Database::open_durable`) — wire-compatible on disk across both SQLite backends.
 - **Opt-in extras** — `ReadOnlyDatabase` for read-only services and `test-support` for deterministic write-fault injection across all backends.
 
 ## Quick start
 
-Pick the layer you need in `Cargo.toml` (`v0.3.0`):
+Keep migration and facade construction in your store's `SqliteStore` implementation.
+Startup owns one running database, and each worker gets a clone of the facade.
+
+```rust,ignore
+let app = ManagedDatabase::new(OpenOptions::new("state/app.sqlite3", 64), ItemStore).await?;
+serve(app.handle()).await;
+app.shutdown().await?;
+```
+
+For synchronous SQLite, import `sole_writer::rusqlite::ManagedDatabase` and omit both
+`.await`s. Use `OpenOptions::observer(...)` to enable telemetry. For a supervisor
+that needs to notice early SQLx writer failure, run `app.run(shutdown)` alongside
+the server after cloning the facade.
+
+### A typed counter
+
+Implement `WriteHandler<M>` on your resource. The handler defines the reply
+and error types for each input.
+
+```rust
+use sole_writer::{QueueError, TypedWriter, WriteHandler, WriterOptions};
+use std::time::SystemTime;
+
+enum Request { Set(i64), Add(i64) }
+struct Counter(i64);
+
+impl WriteHandler<Request> for Counter {
+    type Output = i64;
+    type Error = QueueError;
+
+    fn handle(&mut self, request: Request, _: SystemTime) -> Result<i64, QueueError> {
+        match request {
+            Request::Set(n) => self.0 = n,
+            Request::Add(n) => self.0 += n,
+        }
+        Ok(self.0)
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let writer = TypedWriter::new(Counter(0), WriterOptions::new(64))?;
+    let worker = writer.handle();
+    assert_eq!(writer.send(Request::Set(5))?, 5);
+    assert_eq!(worker.send(Request::Add(2))?, 7);
+    assert_eq!(writer.shutdown()?.0, 7);
+    Ok(())
+}
+```
+
+Use `worker.send_async(message).await` on an async executor. Both paths share
+the queue with ordinary closure writes. The handler owns rollback for failed
+writes. The core reports the outcome and returns the handler error.
+
+For SQLite transactions, implement the backend's `SqliteMessage` on a request
+and call `db.send(request)` (await on SQLx). Set `SqliteStore::App = Database`
+and return `db` from `attach` for direct access to `app.send(...)`.
+See [both transactional examples](tests/managed.rs).
+
+### Installation
+
+Pick the layer you need in `Cargo.toml` (`v0.4.0`):
 
 ```toml
 # 1. Async SQLite (`sqlx` + `tokio` + `#[sole_writer::write]` — default)
 [dependencies]
-sole-writer = "0.3"
+sole-writer = "0.4"
 
 # 2. Synchronous SQLite (`rusqlite` + `#[sole_writer::write]` — no Tokio required)
 [dependencies]
-sole-writer = { version = "0.3", default-features = false, features = ["rusqlite-bundled", "macros"] }
+sole-writer = { version = "0.4", default-features = false, features = ["rusqlite-bundled", "macros"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 # 3. Synchronous SQLite + crash-safe durable journal (still no Tokio or sqlx)
 [dependencies]
-sole-writer = { version = "0.3", default-features = false, features = ["rusqlite-bundled", "macros", "durable"] }
+sole-writer = { version = "0.4", default-features = false, features = ["rusqlite-bundled", "macros", "durable"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 # 4. Generic zero-dependency sole-writer core (0 external crates; add `"durable"` for generic journal)
 [dependencies]
-sole-writer = { version = "0.3", default-features = false }
+sole-writer = { version = "0.4", default-features = false }
 ```
 
 See [Feature flags & dependency footprint](#feature-flags--dependency-footprint) for `durable`, `test-support`, and system `libsqlite3` (`rusqlite` without `-bundled`).
@@ -60,7 +120,7 @@ See [Feature flags & dependency footprint](#feature-flags--dependency-footprint)
   │ • SoleWriter<T>         │    │ • Database / Writer       │    │ • Database / Writer      │
   │ • WriterHandle<Out>     │    │ • ReadOnlyDatabase        │    │ • ReadOnlyDatabase       │
   │ • WriteFuture<R>        │    │ • ReadPool (pure std)     │    │ • MutationSender         │
-  │ • Command<T>            │    │ • #[sole_writer::write]   │    │ • #[sole_writer::write]  │
+  │ • QueueTask<T>          │    │ • #[sole_writer::write]   │    │ • #[sole_writer::write]  │
   │ • durable::generic (opt)│◀───│ • rusqlite::durable (opt) │    │ • durable (opt, sqlx)    │
   └─────────────────────────┘    │ • write_async().await     │    └──────────────────────────┘
                                  └───────────────────────────┘
@@ -78,7 +138,7 @@ Both SQLite backends follow the **exact same three-layer layout**:
 
 ```toml
 [dependencies]
-sole-writer = "0.3"
+sole-writer = "0.4"
 ```
 
 ### 1. Pure SQL store (`src/items/store.rs`)
@@ -192,7 +252,7 @@ impl ItemStore {
 
 ### 2. Wire stores to the sole writer (`src/db.rs`)
 
-Put `#[sole_writer::write(conn, now)]` (or `#[sole_writer::write(conn)]`) right above any async method to route it through `self.db` inside a sole-writer transaction — no `Mutation` enum, no `WriteCommand` impl, no `oneshot`, no `transact(...)`, no manual `.clone()` on store fields:
+Put `#[sole_writer::write(conn, now)]` (or `#[sole_writer::write(conn)]`) right above any async method to route it through `self.db` inside a sole-writer transaction — no `Mutation` enum, no `WriteMessage` impl, no `oneshot`, no `transact(...)`, no manual `.clone()` on store fields:
 
 ```rust,ignore
 // src/db.rs — injects the store alongside sole-writer; zero SQL here.
@@ -215,11 +275,20 @@ pub struct AppDb {
     items: ItemStore,
 }
 
-impl AppDb {
-    pub fn new(db: Database, items: ItemStore) -> Self {
-        Self { db, items }
+impl sole_writer::SqliteStore for ItemStore {
+    type App = AppDb;
+
+    async fn migrate(&self, conn: &mut sqlx::SqliteConnection) -> anyhow::Result<()> {
+        sqlx::migrate!("./migrations").run_direct(None, conn, false).await?;
+        Ok(())
     }
 
+    fn attach(self, db: Database) -> AppDb {
+        AppDb { db, items: self }
+    }
+}
+
+impl AppDb {
     /// Reads run concurrently against the enforced read-only pool (`query_only = ON`).
     pub async fn list_items(&self) -> Result<Vec<Item>, sqlx::Error> {
         self.items.list(self.db.readers()).await
@@ -251,41 +320,19 @@ pub async fn create_and_audit(&self, item: NewItem) -> Result<Item, DbError> {
 ```
 
 - Using a different field name (or a free function)? Pass `#[sole_writer::write(db = self.writer, conn, now)]`.
-- Prefer an explicit command enum per domain (or `sqlx-sqlite` without proc-macros)? Implement `WriteCommand` directly and dispatch via `db.mutations().send(...)` + `transact(...)`, or call `db.write(...)`.
+- Prefer an explicit command enum per domain (or `sqlx-sqlite` without proc-macros)? Implement `WriteMessage` directly and dispatch via `db.mutations().send(...)` + `transact(...)`, or call `db.write(...)`.
 
 ### 3. Startup and callers (`src/main.rs`)
 
 ```rust,ignore
-use std::sync::Arc;
-use sole_writer::{Database, NoopObserver, OpenOptions};
-use tokio_util::sync::CancellationToken;
+use sole_writer::{ManagedDatabase, OpenOptions};
+use crate::items::store::ItemStore;
 
-use crate::{
-    db::AppDb,
-    items::store::{ItemStore, NewItem},
-};
-
-let (db, writer) = Database::open(
-    OpenOptions::new("state/app.sqlite3", 64),
-    async |conn| {
-        sqlx::migrate!("./migrations").run_direct(None, conn, false).await?;
-        Ok(())
-    },
-    Arc::new(NoopObserver),
-)
-.await?;
-
-let app_db = AppDb::new(db, ItemStore);
-let shutdown = CancellationToken::new();
-
-// Handlers and workers only see `app_db`:
-//   let item = app_db.create_item(new_item).await?;
-//   app_db.rename_item(item.id, "hull-1a".into()).await?;
-//   let items = app_db.list_items().await?;
-
-// On shutdown: cancel `shutdown` and await `writer.run(shutdown)` so admitted
-// writes drain and read pools close before the writable connection checkpoints.
-writer.run(shutdown).await?;
+let app = ManagedDatabase::new(OpenOptions::new("state/app.sqlite3", 64), ItemStore).await?;
+let item = app.create_item(new_item).await?;
+app.rename_item(item.id, "hull-1a".into()).await?;
+let items = app.list_items().await?;
+app.shutdown().await?;
 ```
 
 ### 4. Idempotent retries & crash-safe `durable` journal
@@ -320,11 +367,11 @@ For operations that must survive a process crash *before* SQLite commits (and re
 
 ## SQLite with `rusqlite` (synchronous + `write_async` + `durable`)
 
-Want synchronous SQLite with a tiny dependency tree (no Tokio, no sqlx, 2 direct / 16 total crates with bundled `libsqlite3` + proc-macros)? Enable `rusqlite-bundled` and `macros` with `default-features = false` (and add `"durable"` if you want the crash-safe command journal):
+Want synchronous SQLite with a tiny dependency tree (no Tokio, no sqlx, 2 direct / 16 total crates with bundled `libsqlite3` + proc-macros)? Enable `rusqlite-bundled` and `macros` with `default-features = false` (and add `"durable"` if you want the crash-safe message journal):
 
 ```toml
 [dependencies]
-sole-writer = { version = "0.3", default-features = false, features = ["rusqlite-bundled", "macros"] }
+sole-writer = { version = "0.4", default-features = false, features = ["rusqlite-bundled", "macros"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 ```
 
@@ -522,10 +569,21 @@ pub struct AppDb {
     items: ItemStore,
 }
 
-impl AppDb {
-    pub fn new(db: Database, items: ItemStore) -> Self {
-        Self { db, items }
+impl sole_writer::rusqlite::SqliteStore for ItemStore {
+    type App = AppDb;
+    type Error = rusqlite::Error;
+
+    fn migrate(&self, conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(include_str!("../migrations/001_init.sql"))
     }
+
+    fn attach(self, db: Database) -> AppDb {
+        AppDb { db, items: self }
+    }
+}
+
+impl AppDb {
+    pub fn is_closed(&self) -> bool { self.db.is_closed() }
 
     /// Reads run concurrently against the bounded read-only pool (`query_only = ON`).
     pub fn list_items(&self) -> Result<Vec<Item>, ReadError> {
@@ -551,34 +609,26 @@ Just like the async backend, multiple stores share one atomic `BEGIN IMMEDIATE` 
 ### 3. Startup, `ReadOnlyDatabase`, and retries (`src/main.rs`)
 
 ```rust,ignore
-use std::{sync::Arc, thread, time::Duration};
+use std::{thread, time::Duration};
 use sole_writer::{
-    rusqlite::{Database, ReadOnlyDatabase, WriteError},
-    NoopObserver, OpenOptions,
+    rusqlite::{ManagedDatabase, ReadOnlyDatabase, WriteError},
+    OpenOptions,
 };
-
 use crate::{
     db::{AppDb, DbError},
     items::store::{Item, ItemStore, NewItem},
 };
 
-let (db, writer) = Database::open(
-    OpenOptions::new("state/app.sqlite3", 64),
-    |conn| -> rusqlite::Result<()> {
-        conn.execute_batch(include_str!("../migrations/001_init.sql"))
-    },
-    Arc::new(NoopObserver),
-)?;
-
-let app_db = AppDb::new(db.clone(), ItemStore);
+let app = ManagedDatabase::new(OpenOptions::new("state/app.sqlite3", 64), ItemStore)?;
+let item = create_with_retry(&app, new_item)?;
 
 // Safe idempotent retry on `Unavailable` (not admitted) or `OutcomeUnknown` (wait elapsed):
-fn create_with_retry(app_db: &AppDb, db: &Database, item: NewItem) -> Result<Item, DbError> {
+fn create_with_retry(app_db: &AppDb, item: NewItem) -> Result<Item, DbError> {
     let mut backoff = Duration::from_millis(50);
     for attempt in 0..3 {
         match app_db.create_item(item.clone()) {
             Ok(created) => return Ok(created),
-            Err(DbError::Write(WriteError::Unavailable)) if db.is_closed() => {
+            Err(DbError::Write(WriteError::Unavailable)) if app_db.is_closed() => {
                 return Err(DbError::Write(WriteError::Unavailable));
             }
             Err(DbError::Write(WriteError::Unavailable | WriteError::OutcomeUnknown))
@@ -595,7 +645,7 @@ fn create_with_retry(app_db: &AppDb, db: &Database, item: NewItem) -> Result<Ite
 
 // On shutdown: close admission, drain all admitted writes in FIFO order, and close & drain
 // active readers before the writable connection closes so SQLite checkpoints and removes `-wal`.
-writer.shutdown()?;
+app.shutdown()?;
 
 // Read-only companion tools or replicas can open the file without a writer thread:
 let ro = ReadOnlyDatabase::open("state/app.sqlite3".as_ref(), 4)?;
@@ -625,20 +675,20 @@ async fn create_item_async(
 `rusqlite::Database::open_durable` uses the **exact same `SOLEWQ01` binary journal and `write_operation_receipts` table (`RECEIPTS_TABLE_SQL`)** as `sqlx-sqlite` — both SQLite backends are wire-compatible on disk and can recover each other's journals and receipts across restarts:
 
 ```rust,ignore
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 use sole_writer::{
     rusqlite::{
-        durable::{ensure_rollback_safe, Commands, Operation, Outcome, RECEIPTS_TABLE_SQL},
-        Database, WriteError,
+        durable::{ensure_rollback_safe, MessageCodec, Operation, Outcome, RECEIPTS_TABLE_SQL},
+        Database, ManagedDatabase, SqliteStore, WriteError,
     },
-    NoopObserver, OpenOptions,
+    OpenOptions,
 };
 use uuid::Uuid;
 
 struct OrderCommands;
 struct PlaceOrder(String);
 
-impl Commands for OrderCommands {
+impl MessageCodec for OrderCommands {
     fn queue(&self) -> &'static str { "orders" }
     fn decode(
         &self,
@@ -659,21 +709,26 @@ impl Operation for PlaceOrder {
     }
 }
 
-let (db, writer) = Database::open_durable(
-    OpenOptions::new("state/app.sqlite3", 64),
-    |conn| -> rusqlite::Result<()> {
+struct Orders;
+impl SqliteStore for Orders {
+    type App = Database;
+    type Error = rusqlite::Error;
+    fn migrate(&self, conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
         conn.execute_batch(RECEIPTS_TABLE_SQL)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS orders (sku TEXT NOT NULL);")
-    },
-    Arc::new(NoopObserver),
-    Arc::new(OrderCommands),
+    }
+    fn attach(self, db: Database) -> Database { db }
+}
+
+let db = ManagedDatabase::new_durable(
+    OpenOptions::new("state/app.sqlite3", 64), Orders, OrderCommands,
 )?;
 
 let op_id = Uuid::new_v4();
 let receipt = db.mutations().durable().submit(op_id, b"sku-42".to_vec())?;
 let latest = db.mutations().durable().status(op_id)?;
 
-writer.shutdown()?;
+db.shutdown()?;
 // Guard schema rollbacks against uncommitted journal bytes:
 ensure_rollback_safe("state/app.sqlite3".as_ref())?;
 ```
@@ -686,7 +741,7 @@ With `default-features = false`, `sole-writer` compiles with **0 direct and 0 tr
 
 ```toml
 [dependencies]
-sole-writer = { version = "0.3", default-features = false }
+sole-writer = { version = "0.4", default-features = false }
 ```
 
 ### 1. In-memory state machine, ledger, or cache
@@ -793,71 +848,72 @@ async fn push_event(writer: &SoleWriter<Vec<String>>, event: String) -> Result<u
 
 ### 5. Generic crash-safe durable journal (`default-features = false, features = ["durable"]`)
 
-Add `durable` to the core engine (`sole_writer::durable::generic`) to attach a crash-safe `SOLEWQ01` command journal with idempotent receipts and automatic startup replay to **any** `SoleWriter<T>` resource (`redb`, LMDB, DuckDB, custom transactional file store, or in-memory state machine) — with zero SQLite, Tokio, or `sqlx` dependencies:
+Add `durable` to the core engine (`sole_writer::durable::generic`) to attach a crash-safe `SOLEWQ01` message journal with idempotent receipts and automatic startup replay to **any** `SoleWriter<T>` resource (`redb`, LMDB, DuckDB, custom transactional file store, or in-memory state machine) — with zero SQLite, Tokio, or `sqlx` dependencies:
 
 ```toml
 [dependencies]
-sole-writer = { version = "0.3", default-features = false, features = ["durable"] }
+sole-writer = { version = "0.4", default-features = false, features = ["durable"] }
 ```
 
-Implement three small traits — `ReceiptReader`, `DurableCommands`, and `DurableExecutor<T, Op>` — and open with `durable::generic::open_simple` (or `open` with a custom shutdown hook):
+Implement `DurableHandler` on the store. The writer owns the mutable store.
+A cloned read pool lets producers check receipts while the writer is busy.
 
 ```rust,ignore
-use std::sync::Arc;
 use sole_writer::{
-    core::{WriteContext, WriterOptions},
-    durable::generic::{
-        open_simple, ApplyError, BoxError, DurableCommands, DurableExecutor, EntryMeta, Receipt,
-        ReceiptReadError, ReceiptReader,
-    },
-    WriteOutcome,
+    durable::generic::{ApplyError, BoxError, DurableHandler, DurableWriter, EntryMeta, ReceiptReader},
+    WriterOptions,
 };
 use uuid::Uuid;
 
-// 1. Read persisted receipts for idempotency & payload conflict checks:
-impl ReceiptReader for MyReceiptStore {
-    fn receipt(&self, id: Uuid, queue: &str) -> Result<Option<(Vec<u8>, Receipt)>, ReceiptReadError> {
-        self.load_receipt(id, queue)
+impl DurableHandler for MyStore {
+    type Message = Request;
+    const QUEUE: &'static str = "requests";
+
+    fn encode(request: &Request) -> Result<Vec<u8>, BoxError> { request.encode() }
+    fn decode(bytes: &[u8]) -> Result<Request, BoxError> { Request::decode(bytes) }
+
+    fn receipt_reader(&self) -> impl ReceiptReader {
+        let readers = self.readers.clone();
+        move |id, queue: &str| readers.load_receipt(id, queue)
+    }
+
+    fn apply(&mut self, meta: EntryMeta<'_>, request: &Request) -> Result<(), ApplyError> {
+        self.commit_request_and_receipt(meta, request)
+    }
+
+    fn reject(&mut self, meta: EntryMeta<'_>, code: &'static str) -> Result<(), ApplyError> {
+        self.record_rejection(meta, code)
     }
 }
 
-// 2. Decode persisted journal bytes into domain operations:
-impl DurableCommands for MyCommands {
-    type Operation = MyOp;
-    fn queue(&self) -> &'static str { "my-store" }
-    fn decode(&self, payload: &[u8]) -> Result<Box<MyOp>, BoxError> { decode_op(payload) }
-}
-
-// 3. Apply the operation + persist its receipt atomically on `cx.resource()`:
-impl DurableExecutor<MyStore, MyOp> for MyExecutor {
-    fn apply(&self, cx: &mut WriteContext<'_, MyStore>, meta: EntryMeta<'_>, op: &MyOp) -> Result<(), ApplyError> {
-        cx.resource().commit_op_and_receipt(meta, op)?;
-        cx.finish(WriteOutcome::Committed);
-        Ok(())
-    }
-
-    fn reject(&self, cx: &mut WriteContext<'_, MyStore>, meta: EntryMeta<'_>, code: &'static str) -> Result<(), ApplyError> {
-        cx.resource().record_rejection(meta, code)?;
-        cx.finish(WriteOutcome::Committed);
-        Ok(())
-    }
-}
-
-let (writer, producer, handle) = open_simple(
-    "state/store.dat".as_ref(),
-    my_store,
-    WriterOptions::new(64),
-    Arc::new(receipt_reader),
-    Arc::new(MyCommands),
-    Arc::new(MyExecutor),
-)?;
-
-// Submit durable operations alongside ordinary `writer.write(...)` calls on the same FIFO queue:
-let receipt = producer.submit(Uuid::new_v4(), encoded_payload)?;
-let final_store = handle.shutdown()?;
+let writer = DurableWriter::new("state/store.dat", my_store, WriterOptions::new(64))?;
+let id = Uuid::new_v4();
+let receipt = writer.submit(id, Request::Add(2))?;
+let latest = writer.status(id)?;
+let final_store = writer.shutdown()?;
 ```
 
----
+Keep the queue name and encoding stable. Reusing an ID with different bytes
+returns `SubmitError::Conflict`. A queued receipt confirms journaling. Check
+`status` for the final result. Commit the effect and receipt together and roll
+back fully before returning a retryable error. Ordinary `writer.ordinary().write(...)`
+calls share the FIFO and bypass the journal. For separate adapters or a custom
+shutdown hook, see `durable::generic::open`.
+
+## Upgrading from 0.3
+
+The journal format and receipt schema are unchanged. The split constructors
+remain available. Use `OpenOptions::new` to get the default observer, or add
+the new `observer` field to existing struct literals. Split constructors use
+their explicit observer argument.
+
+| 0.3 | 0.4 |
+| --- | --- |
+| `core::Command` | `core::QueueTask` |
+| `send_command` / `send_command_async` | `send_task` / `send_task_async` |
+| `WriteCommand` | `WriteMessage` |
+| `durable::generic::DurableCommands` | `durable::generic::DurableCodec` |
+| `durable::Commands` (both SQLite backends) | `durable::MessageCodec` |
 
 ## Write error semantics
 
@@ -877,7 +933,7 @@ The core (`QueueError`) and both SQLite backends (`WriteError` and `rusqlite::Wr
 | `macros` | on | `#[sole_writer::write(conn, now)]` attribute macro (`sole-writer-macros`) for both async (`sqlx`) and sync (`rusqlite`) methods |
 | `rusqlite` | off | Synchronous SQLite backend (`sole_writer::rusqlite`) linking system `libsqlite3` |
 | `rusqlite-bundled` | off | `rusqlite` backend with bundled `libsqlite3` (no system SQLite dev package required) |
-| `durable` | off | File-backed `SOLEWQ01` durable command journal (Unix-only) and idempotent receipts — works standalone on `core` (`durable::generic`), with `rusqlite` (`rusqlite::Database::open_durable`), or with `sqlx-sqlite` (`Database::open_durable`) |
+| `durable` | off | File-backed `SOLEWQ01` durable message journal (Unix-only) and idempotent receipts — works standalone on `core` (`durable::generic`), with `rusqlite` (`rusqlite::Database::open_durable`), or with `sqlx-sqlite` (`Database::open_durable`) |
 | `test-support` | off | Deterministic write-fault injection seams (`fill_queue`, `hold`, `clock().pin(...)`, `fail_commit_after`, `abort_for_test`); enable only in `[dev-dependencies]` |
 
 Measured dependency footprint (`cargo tree -p sole-writer ... -e normal,build`, excluding `sole-writer` itself):

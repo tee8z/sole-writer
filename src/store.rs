@@ -36,14 +36,14 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// What applying one write command returns. The queue carries `dyn WriteCommand`, so the
+/// What applying one write command returns. The queue carries `dyn WriteMessage`, so the
 /// application has to name a boxed future: that is the type erasure this boundary requires.
 pub type Applied<'a> = BoxFuture<'a, anyhow::Result<()>>;
 
 /// One write, owned by one domain. Each domain implements it on its own typed
 /// `writes::Mutation` enum, so the queue carries a boxed command and this kernel names
 /// no domain.
-pub trait WriteCommand: Send + 'static {
+pub trait WriteMessage: Send + 'static {
     /// Apply this command, which means running its own dispatch and handing each arm's
     /// work to [`crate::transact`]. `Err` only when the connection itself is unusable; a
     /// failed write rolls back, replies, and leaves the writer running.
@@ -57,7 +57,7 @@ pub trait WriteCommand: Send + 'static {
     }
 }
 
-/// Commands only tests send: they hold the writer, inject failures, or run raw statements.
+/// MessageCodec only tests send: they hold the writer, inject failures, or run raw statements.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) enum TestMutation {
     /// Holds the writer until released, so ordering tests can queue work behind it.
@@ -90,7 +90,7 @@ pub struct FullQueue {
 
 /// An admitted command, with what the writer needs to account for it.
 pub(crate) struct Admitted {
-    pub(crate) command: Box<dyn WriteCommand>,
+    pub(crate) command: Box<dyn WriteMessage>,
     /// Signals when this command leaves the queue and gets the writer's turn.
     pub(crate) started: oneshot::Sender<()>,
     /// Write time is measured from admission, so it includes the queue wait.
@@ -202,11 +202,11 @@ impl MutationSender {
         outcome_unknown: CommandError,
     ) -> Result<Output, MutationError>
     where
-        Command: WriteCommand,
+        Command: WriteMessage,
         MutationError: From<WriteError> + From<CommandError>,
     {
         let (respond_to, response) = oneshot::channel();
-        // The one place a domain's typed command becomes the queue's `dyn WriteCommand`.
+        // The one place a domain's typed command becomes the queue's `dyn WriteMessage`.
         let started = self.admit(Box::new(mutation(respond_to)))?;
         match tokio::time::timeout(self.queue_wait, started).await {
             Ok(Ok(())) => {}
@@ -221,7 +221,7 @@ impl MutationSender {
     /// Admit a transactional write closure directly to the sole writer.
     ///
     /// With the default `macros` feature enabled, prefer `#[sole_writer::write(conn, now)]`
-    /// on your async methods, or implement [`WriteCommand`] on a typed domain `Mutation` enum
+    /// on your async methods, or implement [`WriteMessage`] on a typed domain `Mutation` enum
     /// for large multi-module domains.
     pub async fn write<T, E, F>(&self, apply: F) -> Result<T, E>
     where
@@ -256,7 +256,7 @@ impl MutationSender {
             respond_to: oneshot::Sender<Result<T, ClosureError<E>>>,
         }
 
-        impl<F, T, E> WriteCommand for ClosureCommand<F, T, E>
+        impl<F, T, E> WriteMessage for ClosureCommand<F, T, E>
         where
             T: Send + 'static,
             E: From<WriteError> + Send + 'static,
@@ -304,7 +304,7 @@ impl MutationSender {
             respond_to: oneshot::Sender<Result<crate::WalCheckpoint, WriteError>>,
         }
 
-        impl WriteCommand for CheckpointCommand {
+        impl WriteMessage for CheckpointCommand {
             fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
                 Box::pin(async move {
                     let Self { mode, respond_to } = *self;
@@ -327,7 +327,7 @@ impl MutationSender {
     /// rejects it immediately.
     pub(crate) fn admit(
         &self,
-        command: Box<dyn WriteCommand>,
+        command: Box<dyn WriteMessage>,
     ) -> Result<oneshot::Receiver<()>, WriteError> {
         if self.closed.is_cancelled() {
             self.observer.on_outcome(WriteOutcome::Rejected);

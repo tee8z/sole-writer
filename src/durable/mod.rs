@@ -10,12 +10,12 @@
 //! - **Generic core ([`generic`])** — works with *any* [`crate::SoleWriter<T>`] resource (`redb`,
 //!   LMDB, DuckDB, custom transactional file stores, or in-memory state machines) under
 //!   `--no-default-features --features durable` with zero SQLite, Tokio, or `sqlx` dependencies.
-//!   Implement [`generic::ReceiptReader`], [`generic::DurableCommands`], and
+//!   Implement [`generic::ReceiptReader`], [`generic::DurableCodec`], and
 //!   [`generic::DurableExecutor`], then start with [`generic::open`] or [`generic::open_simple`].
 //! - **Synchronous SQLite (`sole_writer::rusqlite::durable`)** — built directly on [`generic`]
 //!   via `rusqlite::Database::open_durable`, sharing the exact same `SOLEWQ01` binary journal and
 //!   [`RECEIPTS_TABLE_SQL`] schema as `sqlx-sqlite`.
-//! - **Async SQLite (`sqlx-sqlite`)** — `Database::open_durable` with `durable::Commands`,
+//! - **Async SQLite (`sqlx-sqlite`)** — `Database::open_durable` with `durable::MessageCodec`,
 //!   `durable::Operation`, and `db.mutations().durable()`.
 use std::{
     borrow::Cow,
@@ -44,7 +44,7 @@ use uuid::Uuid;
 
 #[cfg(feature = "sqlx-sqlite")]
 use crate::{
-    store::{ActiveGuard, Admitted, Applied, WriteCommand},
+    store::{ActiveGuard, Admitted, Applied, WriteMessage},
     writer::{transact, WriterContext},
     WriteError, WriterObserver,
 };
@@ -244,7 +244,7 @@ pub async fn ensure_rollback_safe(database: &Path) -> Result<()> {
 /// domain service exists, so this kernel carries every payload opaquely and the application
 /// injects its own command set at [`crate::Database::open_durable`].
 #[cfg(feature = "sqlx-sqlite")]
-pub trait Commands: Send + Sync + 'static {
+pub trait MessageCodec: Send + Sync + 'static {
     /// The name this command set's queue is stored under: its journal files are `<queue>.wal`,
     /// `<queue>.lock` and `<queue>.next` in the database's `.queues` directory, and every
     /// receipt row carries it in `write_operation_receipts.queue`. It is persisted data, so a
@@ -268,7 +268,7 @@ pub trait Operation: Send + Sync {
 
 /// What applying one journaled operation returns. The kernel awaits it inside the writer's
 /// transaction, so the application has to name a boxed future: that is the type erasure this
-/// boundary requires, as [`WriteCommand`] already does.
+/// boundary requires, as [`WriteMessage`] already does.
 #[cfg(feature = "sqlx-sqlite")]
 pub type Replayed<'a> = BoxFuture<'a, std::result::Result<Outcome, WriteError>>;
 
@@ -307,7 +307,7 @@ impl Entry {
     fn admitted(
         self,
         observer: &Arc<dyn WriterObserver>,
-        commands: &Arc<dyn Commands>,
+        commands: &Arc<dyn MessageCodec>,
     ) -> Admitted {
         let (started, _) = oneshot::channel();
         Admitted {
@@ -326,13 +326,13 @@ impl Entry {
 #[cfg(feature = "sqlx-sqlite")]
 struct Journaled {
     entry: Entry,
-    commands: Arc<dyn Commands>,
+    commands: Arc<dyn MessageCodec>,
 }
 
 /// A journaled entry reaches the writer as any other command does, so the writer's
 /// dispatch stays free of durable's own handles: [`WriterContext`] carries them.
 #[cfg(feature = "sqlx-sqlite")]
-impl WriteCommand for Journaled {
+impl WriteMessage for Journaled {
     fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
         Box::pin(execute(cx, *self))
     }
@@ -367,7 +367,7 @@ pub enum SubmitError {
     /// The operation ID already exists in the journal or `write_operation_receipts` with a
     /// different payload hash (map to HTTP `409 Conflict`).
     Conflict,
-    /// The operation ID is nil, the payload exceeds [`MAX_PAYLOAD`], or `Commands::decode`
+    /// The operation ID is nil, the payload exceeds [`MAX_PAYLOAD`], or `MessageCodec::decode`
     /// rejected the payload before journaling.
     Invalid,
     /// Persisting or checking the durable journal/receipts failed. If an append may have
@@ -417,7 +417,7 @@ pub struct Producer {
     closed: CancellationToken,
     readers: SqlitePool,
     index: PendingIndex,
-    commands: Arc<dyn Commands>,
+    commands: Arc<dyn MessageCodec>,
 }
 
 #[cfg(feature = "sqlx-sqlite")]
@@ -558,7 +558,7 @@ pub(crate) struct Appender {
     observer: Arc<dyn WriterObserver>,
     capacity: usize,
     index: PendingIndex,
-    commands: Arc<dyn Commands>,
+    commands: Arc<dyn MessageCodec>,
 }
 
 #[cfg(feature = "sqlx-sqlite")]
@@ -569,7 +569,7 @@ pub(crate) async fn open(
     closed: CancellationToken,
     readers: SqlitePool,
     observer: Arc<dyn WriterObserver>,
-    commands: Arc<dyn Commands>,
+    commands: Arc<dyn MessageCodec>,
 ) -> Result<(Producer, Appender, Vec<Admitted>)> {
     let path = path.to_owned();
     let name = commands.queue();
@@ -849,7 +849,7 @@ struct TestCommands;
 
 /// Test command set for tests that open a database with a durable queue.
 #[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
-pub fn test_commands() -> Arc<dyn Commands> {
+pub fn test_commands() -> Arc<dyn MessageCodec> {
     Arc::new(TestCommands)
 }
 
@@ -870,7 +870,7 @@ pub(super) const REFUSED: &[u8] = &[0];
 pub(super) const TEST_QUEUE: &str = "test";
 
 #[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
-impl Commands for TestCommands {
+impl MessageCodec for TestCommands {
     fn queue(&self) -> &'static str {
         TEST_QUEUE
     }
