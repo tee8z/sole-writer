@@ -59,7 +59,7 @@ test-support = []
 sole-writer-macros = { version = "0.4.0", path = "macros", optional = true }
 
 # Optional dependencies used only when `rusqlite` is enabled.
-rusqlite = { version = "0.43", default-features = false, optional = true }
+rusqlite = { version = "0.44", default-features = false, optional = true }
 
 # Optional dependencies used only when `sqlx-sqlite` is enabled.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
