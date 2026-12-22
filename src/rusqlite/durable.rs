@@ -11,7 +11,7 @@
 //! use std::{sync::Arc, time::SystemTime};
 //! use sole_writer::{
 //!     rusqlite::{
-//!         durable::{Commands, Operation, Outcome, State, RECEIPTS_TABLE_SQL},
+//!         durable::{MessageCodec, Operation, Outcome, State, RECEIPTS_TABLE_SQL},
 //!         Database, WriteError,
 //!     },
 //!     NoopObserver, OpenOptions,
@@ -21,7 +21,7 @@
 //! struct NoteCommands;
 //! struct InsertNote(String);
 //!
-//! impl Commands for NoteCommands {
+//! impl MessageCodec for NoteCommands {
 //!     fn queue(&self) -> &'static str {
 //!         "notes"
 //!     }
@@ -76,7 +76,7 @@ use uuid::Uuid;
 use crate::{
     core::WriteContext,
     durable::generic::{
-        ApplyError, BoxError, DurableCommands, DurableExecutor, EntryMeta, ReceiptReadError,
+        ApplyError, BoxError, DurableCodec, DurableExecutor, EntryMeta, ReceiptReadError,
         ReceiptReader,
     },
     WriteOutcome,
@@ -96,7 +96,7 @@ pub use crate::durable::{
 /// Replay decodes journal records before higher-level domain services exist, so the kernel carries
 /// payloads opaquely and calls [`Self::decode`] before journaling, during startup recovery, and on
 /// each writer turn.
-pub trait Commands: Send + Sync + 'static {
+pub trait MessageCodec: Send + Sync + 'static {
     /// Persistent queue name used for `<queue>.wal`, `<queue>.lock`, `<queue>.next`, and
     /// `write_operation_receipts.queue`.
     fn queue(&self) -> &'static str;
@@ -119,9 +119,9 @@ pub trait Operation: Send + Sync {
     ) -> Result<Outcome, WriteError>;
 }
 
-pub(crate) struct CommandsAdapter(pub(crate) Arc<dyn Commands>);
+pub(crate) struct CommandsAdapter(pub(crate) Arc<dyn MessageCodec>);
 
-impl DurableCommands for CommandsAdapter {
+impl DurableCodec for CommandsAdapter {
     type Operation = dyn Operation;
 
     fn queue(&self) -> &'static str {
@@ -368,12 +368,12 @@ struct TestCommands;
 /// Mirrors `sole_writer::durable::test_commands()`: writes each opaque non-empty payload into
 /// `durable_test_applications(payload)`.
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_commands() -> Arc<dyn Commands> {
+pub fn test_commands() -> Arc<dyn MessageCodec> {
     Arc::new(TestCommands)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl Commands for TestCommands {
+impl MessageCodec for TestCommands {
     fn queue(&self) -> &'static str {
         "test"
     }

@@ -16,7 +16,7 @@ use sole_writer::{
     durable::generic::DurableOpenError,
     rusqlite::{
         durable::{
-            ensure_rollback_safe, Commands, DurableError, Operation, Outcome, Receipt, State,
+            ensure_rollback_safe, DurableError, MessageCodec, Operation, Outcome, Receipt, State,
             SubmitError, MAX_PAYLOAD, RECEIPTS_TABLE_SQL,
         },
         Database, OpenError, ShutdownError, WriteError, Writer,
@@ -58,7 +58,7 @@ enum DemoOp {
     },
 }
 
-impl Commands for DemoCommands {
+impl MessageCodec for DemoCommands {
     fn queue(&self) -> &'static str {
         self.queue
     }
@@ -737,7 +737,27 @@ fn apply_preexisting_receipt_idempotent_on_match_and_rejected_on_mismatch() {
 #[test]
 fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
     use sole_writer::durable as sqlx_durable;
-    use tokio_util::sync::CancellationToken;
+    struct LogStore;
+    impl sole_writer::rusqlite::SqliteStore for LogStore {
+        type App = Database;
+        type Error = rusqlite::Error;
+        fn migrate(&self, conn: &mut Connection) -> rusqlite::Result<()> {
+            migrate_demo(conn)
+        }
+        fn attach(self, db: Database) -> Database {
+            db
+        }
+    }
+
+    impl sole_writer::SqliteStore for LogStore {
+        type App = sole_writer::Database;
+        async fn migrate(&self, _: &mut sqlx::SqliteConnection) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn attach(self, db: Self::App) -> Self::App {
+            db
+        }
+    }
 
     struct SqlxLogCommands;
     struct SqlxLogOp(String);
@@ -758,7 +778,7 @@ fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
         }
     }
 
-    impl sqlx_durable::Commands for SqlxLogCommands {
+    impl sqlx_durable::MessageCodec for SqlxLogCommands {
         fn queue(&self) -> &'static str {
             "xcompat"
         }
@@ -778,11 +798,10 @@ fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
     // Step 1: Write durable operation with `rusqlite`.
     let id_rusqlite = Uuid::new_v4();
     {
-        let (db, writer) = Database::open_durable(
+        let db = sole_writer::rusqlite::ManagedDatabase::new_durable(
             OpenOptions::new(&path, 8),
-            migrate_demo,
-            Arc::new(NoopObserver),
-            Arc::new(DemoCommands::new("xcompat")),
+            LogStore,
+            DemoCommands::new("xcompat"),
         )
         .unwrap();
         db.mutations()
@@ -791,7 +810,7 @@ fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
             .unwrap();
         let receipt = wait_for_final_status(&db, id_rusqlite);
         assert_eq!(receipt.state, State::Succeeded);
-        shutdown_bounded(writer).unwrap();
+        db.shutdown().unwrap();
     }
 
     // Step 2: Reopen the EXACT same SQLite file & `.queues` directory with `sqlx-sqlite`!
@@ -802,11 +821,10 @@ fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (db, writer) = sole_writer::Database::open_durable(
+        let db = sole_writer::ManagedDatabase::new_durable(
             OpenOptions::new(&path, 8),
-            async |_| Ok(()),
-            Arc::new(NoopObserver),
-            Arc::new(SqlxLogCommands),
+            LogStore,
+            SqlxLogCommands,
         )
         .await
         .unwrap();
@@ -852,9 +870,7 @@ fn cross_backend_compatibility_between_rusqlite_and_sqlx() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let stop = CancellationToken::new();
-        stop.cancel();
-        writer.run(stop).await.unwrap();
+        db.shutdown().await.unwrap();
     });
 
     // Step 3: Reopen with `rusqlite` and verify it sees BOTH receipts and BOTH rows!

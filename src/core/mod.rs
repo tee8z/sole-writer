@@ -3,7 +3,7 @@
 //! One dedicated OS thread owns a mutable resource `T` and applies admitted commands one at a
 //! time in strict FIFO order. Callers hold a cheaply cloneable [`SoleWriter<T>`] handle for
 //! bounded, non-blocking admission ([`SoleWriter::write`], [`SoleWriter::try_write`],
-//! [`SoleWriter::write_async`], [`SoleWriter::send_command`]), while a single [`WriterHandle`]
+//! [`SoleWriter::write_async`], [`SoleWriter::send_task`]), while a single [`WriterHandle`]
 //! owns the writer thread's graceful shutdown lifecycle.
 //!
 //! Because `SoleWriter<T>` only requires `T: Send + 'static` (never `Sync` or `Clone`), it fits
@@ -110,7 +110,9 @@
 
 mod queue;
 mod reply;
+mod typed;
 mod writer;
+pub use typed::{TypedWriter, WriteHandler};
 
 use std::{
     fmt,
@@ -128,7 +130,7 @@ pub use queue::FullQueue;
 #[allow(unused_imports)]
 pub(crate) use queue::QueuePermit;
 pub use reply::{reply_channel, RecvError, ReplyReceiver, ReplySender, WriteFuture};
-pub use writer::{Command, SoleWriter, WriteContext, WriterHandle};
+pub use writer::{QueueTask, SoleWriter, WriteContext, WriterHandle};
 
 /// Configuration for spawning a [`SoleWriter`].
 #[derive(Clone)]

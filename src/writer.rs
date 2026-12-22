@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(feature = "durable")]
 use crate::durable;
 #[cfg(any(test, feature = "test-support"))]
-use crate::store::{Applied, TestMutation, WriteCommand};
+use crate::store::{Applied, TestMutation, WriteMessage};
 use crate::{
     store::{ActiveGuard, Admitted},
     WriteOutcome, WriterObserver,
@@ -364,7 +364,7 @@ impl Task {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl WriteCommand for TestMutation {
+impl WriteMessage for TestMutation {
     fn apply<'a>(self: Box<Self>, cx: &'a mut WriterContext<'_>) -> Applied<'a> {
         Box::pin(self.run(cx))
     }

@@ -119,7 +119,9 @@
 #[cfg(feature = "durable")]
 pub mod durable;
 mod error;
+mod managed;
 mod pool;
+pub use managed::{ManagedDatabase, SqliteMessage, SqliteStore};
 
 use std::{
     fmt,
@@ -132,7 +134,7 @@ use std::{
 };
 
 use crate::{
-    core::{Command, ReplySender, SoleWriter, WriteContext, WriterHandle, WriterOptions},
+    core::{QueueTask, ReplySender, SoleWriter, WriteContext, WriterHandle, WriterOptions},
     CheckpointMode, OpenOptions, WalCheckpoint, WriteOutcome, WriterObserver, DEFAULT_HEALTH_WAIT,
     DEFAULT_LOCK_WAIT,
 };
@@ -368,7 +370,7 @@ impl Database {
         options: OpenOptions,
         migrate: impl FnOnce(&mut ::rusqlite::Connection) -> Result<(), E>,
         observer: Arc<dyn WriterObserver>,
-        commands: Arc<dyn durable::Commands>,
+        commands: Arc<dyn durable::MessageCodec>,
     ) -> Result<(Self, Writer), OpenError>
     where
         E: Into<Box<dyn std::error::Error + Send + Sync + 'static>>,
@@ -558,7 +560,7 @@ impl MutationSender {
         F: FnOnce(&mut ::rusqlite::Transaction<'_>, SystemTime) -> Result<T, E> + Send + 'static,
     {
         self.writer
-            .send_command(|respond_to| TransactionCommand { apply, respond_to })
+            .send_task(|respond_to| TransactionCommand { apply, respond_to })
             .map_err(|err| E::from(WriteError::from(err)))?
     }
 
@@ -577,7 +579,7 @@ impl MutationSender {
     {
         let future = self
             .writer
-            .send_command_async(|respond_to| TransactionCommand { apply, respond_to })
+            .send_task_async(|respond_to| TransactionCommand { apply, respond_to })
             .map_err(|err| E::from(WriteError::from(err)))?;
         future.await.map_err(|err| E::from(WriteError::from(err)))?
     }
@@ -585,7 +587,7 @@ impl MutationSender {
     /// Run `PRAGMA wal_checkpoint(...)` on the sole writer's connection outside any transaction.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<WalCheckpoint, WriteError> {
         self.writer
-            .send_command(|respond_to| CheckpointCommand { mode, respond_to })
+            .send_task(|respond_to| CheckpointCommand { mode, respond_to })
             .map_err(WriteError::from)?
     }
 
@@ -638,7 +640,7 @@ impl MutationSender {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_commit_after(&self, skip: usize) {
         self.writer
-            .send_command(|respond_to| FailCommitCommand { skip, respond_to })
+            .send_task(|respond_to| FailCommitCommand { skip, respond_to })
             .expect("the writer arms the injected failure");
     }
 }
@@ -796,7 +798,7 @@ struct TransactionCommand<F, T, E> {
     respond_to: ReplySender<Result<T, E>>,
 }
 
-impl<F, T, E> Command<WriterState> for TransactionCommand<F, T, E>
+impl<F, T, E> QueueTask<WriterState> for TransactionCommand<F, T, E>
 where
     T: Send + 'static,
     E: From<WriteError> + Send + 'static,
@@ -920,7 +922,7 @@ struct CheckpointCommand {
     respond_to: ReplySender<Result<WalCheckpoint, WriteError>>,
 }
 
-impl Command<WriterState> for CheckpointCommand {
+impl QueueTask<WriterState> for CheckpointCommand {
     fn execute(
         self: Box<Self>,
         cx: &mut WriteContext<'_, WriterState>,
@@ -950,7 +952,7 @@ struct FailCommitCommand {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl Command<WriterState> for FailCommitCommand {
+impl QueueTask<WriterState> for FailCommitCommand {
     fn execute(
         self: Box<Self>,
         cx: &mut WriteContext<'_, WriterState>,

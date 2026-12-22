@@ -5,7 +5,11 @@
 //!
 //! At the center is [`SoleWriter`] (always available under `default-features = false`, pure
 //! `std`, zero external crates): one dedicated OS thread owns a mutable resource `T` and applies
-//! admitted commands one at a time in strict FIFO order behind a bounded queue.
+//! admitted messages one at a time in strict FIFO order behind a bounded queue.
+//!
+//! Start with [`TypedWriter::new`] and [`WriteHandler`] for typed writes.
+//! For SQLite, use `ManagedDatabase::new(options, store)` in the backend module.
+//! With `durable`, `durable::generic::DurableWriter` adds typed journal submissions.
 //!
 //! Use [`core`] directly for any single-writer or `!Sync` resource:
 //! - In-memory state machines, ledgers, or caches with bounded backpressure and graceful drain.
@@ -61,15 +65,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(feature = "sqlx-sqlite")]
 use std::{
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(feature = "sqlx-sqlite")]
@@ -84,6 +85,11 @@ use tokio::sync::mpsc;
 #[cfg(feature = "sqlx-sqlite")]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "sqlx-sqlite")]
+mod managed;
+#[cfg(feature = "sqlx-sqlite")]
+pub use managed::{ManagedDatabase, SqliteMessage, SqliteStore};
+
 pub mod core;
 #[cfg(feature = "rusqlite")]
 pub mod rusqlite;
@@ -96,14 +102,14 @@ mod store;
 mod writer;
 
 pub use core::{
-    QueueError, ShutdownError, SoleWriter, SpawnError, WriteContext, WriteFuture, WriterHandle,
-    WriterOptions,
+    QueueError, ShutdownError, SoleWriter, SpawnError, TypedWriter, WriteContext, WriteFuture,
+    WriteHandler, WriterHandle, WriterOptions,
 };
 
 #[cfg(feature = "macros")]
 pub use sole_writer_macros::write;
 #[cfg(feature = "sqlx-sqlite")]
-pub use store::{Applied, WriteCommand};
+pub use store::{Applied, WriteMessage};
 #[cfg(feature = "sqlx-sqlite")]
 pub use writer::{transact, Writer, WriterContext};
 
@@ -241,8 +247,10 @@ pub const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(2);
 pub const DEFAULT_READER_MAX_CONNECTIONS: u32 = 4;
 
 /// Configuration for opening a SQLite database.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenOptions {
+    /// Observer for managed startup. Split constructors take an explicit observer.
+    pub observer: Arc<dyn WriterObserver>,
     pub path: PathBuf,
     pub capacity: usize,
     pub reader_max_connections: u32,
@@ -251,9 +259,29 @@ pub struct OpenOptions {
     pub queue_wait: Duration,
 }
 
+impl std::fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenOptions")
+            .field("path", &self.path)
+            .field("capacity", &self.capacity)
+            .field("reader_max_connections", &self.reader_max_connections)
+            .field("lock_wait", &self.lock_wait)
+            .field("health_wait", &self.health_wait)
+            .field("queue_wait", &self.queue_wait)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OpenOptions {
+    /// Set telemetry for managed startup. Defaults to [`NoopObserver`].
+    pub fn observer(mut self, observer: Arc<dyn WriterObserver>) -> Self {
+        self.observer = observer;
+        self
+    }
+
     pub fn new(path: impl Into<PathBuf>, capacity: usize) -> Self {
         Self {
+            observer: Arc::new(NoopObserver),
             path: path.into(),
             capacity,
             reader_max_connections: DEFAULT_READER_MAX_CONNECTIONS,
@@ -559,7 +587,7 @@ impl Database {
         options: OpenOptions,
         migrate: impl AsyncFnOnce(&mut SqliteConnection) -> Result<()>,
         observer: Arc<dyn WriterObserver>,
-        commands: Arc<dyn durable::Commands>,
+        commands: Arc<dyn durable::MessageCodec>,
     ) -> Result<(Self, Writer)> {
         let (connection, readers, health) = open_writable_connection(&options, migrate).await?;
         let ready = Arc::new(AtomicBool::new(true));

@@ -1,5 +1,5 @@
 //! Generic sole-writer thread, [`SoleWriter`] admission handle, [`WriterHandle`] lifecycle owner,
-//! [`WriteContext`], and [`Command`] trait.
+//! [`WriteContext`], and [`QueueTask`] trait.
 
 use std::{
     fmt,
@@ -69,7 +69,7 @@ impl<T> WriteContext<'_, T> {
 /// Returning `Err(...)` signals a fatal resource fault: the writer stops immediately without
 /// running further queued commands or the shutdown hook, wakes remaining waiters with
 /// [`QueueError::OutcomeUnknown`], and surfaces the error via [`ShutdownError::Fatal`].
-pub trait Command<T>: Send + 'static {
+pub trait QueueTask<T>: Send + 'static {
     fn execute(
         self: Box<Self>,
         cx: &mut WriteContext<'_, T>,
@@ -193,7 +193,7 @@ impl<T: Send + 'static> SoleWriter<T> {
     pub(crate) fn spawn_with_recovery<F, Out>(
         resource: T,
         options: WriterOptions,
-        recovery: Vec<Box<dyn Command<T>>>,
+        recovery: Vec<Box<dyn QueueTask<T>>>,
         on_shutdown: F,
     ) -> Result<(Self, WriterHandle<Out>), SpawnError>
     where
@@ -271,7 +271,7 @@ impl<T: Send + 'static> SoleWriter<T> {
         R: Send + 'static,
         F: FnOnce(&mut T, SystemTime) -> R + Send + 'static,
     {
-        self.send_command(|respond_to| WriteClosure {
+        self.send_task(|respond_to| WriteClosure {
             apply: f,
             respond_to,
         })
@@ -297,7 +297,7 @@ impl<T: Send + 'static> SoleWriter<T> {
         E: From<QueueError> + Send + 'static,
         F: FnOnce(&mut T, SystemTime) -> Result<R, E> + Send + 'static,
     {
-        self.send_command(|respond_to| TryWriteClosure {
+        self.send_task(|respond_to| TryWriteClosure {
             apply: f,
             respond_to,
         })
@@ -319,23 +319,20 @@ impl<T: Send + 'static> SoleWriter<T> {
         R: Send + 'static,
         F: FnOnce(&mut T, SystemTime) -> R + Send + 'static,
     {
-        self.send_command_async(|respond_to| WriteClosure {
+        self.send_task_async(|respond_to| WriteClosure {
             apply: f,
             respond_to,
         })
     }
 
-    /// Admit a custom [`Command`] non-blockingly and block for its reply.
+    /// Admit a custom [`QueueTask`] non-blockingly and block for its reply.
     ///
     /// Waits at most [`Self::queue_wait`] for the writer thread to begin executing the command;
     /// once execution begins, waits until the command replies or the writer exits.
-    pub fn send_command<R, C>(
-        &self,
-        build: impl FnOnce(ReplySender<R>) -> C,
-    ) -> Result<R, QueueError>
+    pub fn send_task<R, C>(&self, build: impl FnOnce(ReplySender<R>) -> C) -> Result<R, QueueError>
     where
         R: Send + 'static,
-        C: Command<T>,
+        C: QueueTask<T>,
     {
         let (respond_to, response) = reply_channel();
         let command = Box::new(build(respond_to));
@@ -349,14 +346,14 @@ impl<T: Send + 'static> SoleWriter<T> {
         response.recv().map_err(|_| QueueError::OutcomeUnknown)
     }
 
-    /// Admit a custom [`Command`] non-blockingly and return a [`WriteFuture`] for its reply.
-    pub fn send_command_async<R, C>(
+    /// Admit a custom [`QueueTask`] non-blockingly and return a [`WriteFuture`] for its reply.
+    pub fn send_task_async<R, C>(
         &self,
         build: impl FnOnce(ReplySender<R>) -> C,
     ) -> Result<WriteFuture<R>, QueueError>
     where
         R: Send + 'static,
-        C: Command<T>,
+        C: QueueTask<T>,
     {
         let (respond_to, response) = reply_channel();
         let command = Box::new(build(respond_to));
@@ -541,7 +538,7 @@ struct WriteClosure<F, R> {
     respond_to: ReplySender<R>,
 }
 
-impl<T, R, F> Command<T> for WriteClosure<F, R>
+impl<T, R, F> QueueTask<T> for WriteClosure<F, R>
 where
     R: Send + 'static,
     F: FnOnce(&mut T, SystemTime) -> R + Send + 'static,
@@ -561,12 +558,12 @@ where
     }
 }
 
-struct TryWriteClosure<F, R, E> {
-    apply: F,
-    respond_to: ReplySender<Result<R, E>>,
+pub(super) struct TryWriteClosure<F, R, E> {
+    pub(super) apply: F,
+    pub(super) respond_to: ReplySender<Result<R, E>>,
 }
 
-impl<T, R, E, F> Command<T> for TryWriteClosure<F, R, E>
+impl<T, R, E, F> QueueTask<T> for TryWriteClosure<F, R, E>
 where
     R: Send + 'static,
     E: Send + 'static,
@@ -599,7 +596,7 @@ struct HoldCommand {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl<T> Command<T> for HoldCommand {
+impl<T> QueueTask<T> for HoldCommand {
     fn execute(
         self: Box<Self>,
         cx: &mut WriteContext<'_, T>,
@@ -690,7 +687,7 @@ mod tests {
         }
     }
 
-    impl Command<Vec<&'static str>> for PushCmd {
+    impl QueueTask<Vec<&'static str>> for PushCmd {
         fn execute(
             self: Box<Self>,
             cx: &mut WriteContext<'_, Vec<&'static str>>,
@@ -707,7 +704,7 @@ mod tests {
         release: mpsc::Receiver<()>,
     }
 
-    impl Command<Vec<&'static str>> for BlockingPushCmd {
+    impl QueueTask<Vec<&'static str>> for BlockingPushCmd {
         fn execute(
             self: Box<Self>,
             cx: &mut WriteContext<'_, Vec<&'static str>>,
@@ -722,7 +719,7 @@ mod tests {
 
     struct FatalCmd(&'static str);
 
-    impl Command<Vec<&'static str>> for FatalCmd {
+    impl QueueTask<Vec<&'static str>> for FatalCmd {
         fn execute(
             self: Box<Self>,
             cx: &mut WriteContext<'_, Vec<&'static str>>,
@@ -858,7 +855,7 @@ mod tests {
         )
         .unwrap();
         let permit = writer.try_reserve_permit().unwrap();
-        let _ = writer.send_command_async(|_tx: ReplySender<()>| FatalCmd("boom"));
+        let _ = writer.send_task_async(|_tx: ReplySender<()>| FatalCmd("boom"));
         assert!(matches!(
             bounded_shutdown(handle),
             Err(ShutdownError::Fatal(_))
@@ -951,7 +948,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let skipped_ran = Arc::new(AtomicBool::new(false));
         struct FlagCmd(Arc<AtomicBool>);
-        impl Command<Vec<&'static str>> for FlagCmd {
+        impl QueueTask<Vec<&'static str>> for FlagCmd {
             fn execute(
                 self: Box<Self>,
                 cx: &mut WriteContext<'_, Vec<&'static str>>,

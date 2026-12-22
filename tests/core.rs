@@ -19,7 +19,7 @@ use std::{
 
 use sole_writer::{
     core::{
-        reply_channel, Command, QueueError, RecvError, ReplySender, ShutdownError, SoleWriter,
+        reply_channel, QueueError, QueueTask, RecvError, ReplySender, ShutdownError, SoleWriter,
         SpawnError, WriteContext, WriteFuture, WriterClock, WriterHandle, WriterOptions,
     },
     WriteOutcome, WriterObserver,
@@ -682,7 +682,7 @@ fn fatal_command_error_stops_writer_wakes_waiters_and_surfaces_via_shutdown() {
         respond_to: ReplySender<()>,
     }
 
-    impl Command<u32> for FatalCmd {
+    impl QueueTask<u32> for FatalCmd {
         fn execute(
             self: Box<Self>,
             cx: &mut WriteContext<'_, u32>,
@@ -711,7 +711,7 @@ fn fatal_command_error_stops_writer_wakes_waiters_and_surfaces_via_shutdown() {
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let fatal_fut = writer
-        .send_command_async(move |respond_to| FatalCmd {
+        .send_task_async(move |respond_to| FatalCmd {
             started: started_tx,
             release: release_rx,
             respond_to,
@@ -815,7 +815,7 @@ fn observer_active_guard_barrier_and_drop_active_for_non_transactional_ops() {
         respond_to: ReplySender<u32>,
     }
 
-    impl Command<u32> for CheckpointCmd {
+    impl QueueTask<u32> for CheckpointCmd {
         fn execute(
             self: Box<Self>,
             cx: &mut WriteContext<'_, u32>,
@@ -856,7 +856,7 @@ fn observer_active_guard_barrier_and_drop_active_for_non_transactional_ops() {
     // without incrementing outcomes or durations.
     let obs_clone = Arc::clone(&observer);
     let val = writer
-        .send_command(|respond_to| CheckpointCmd {
+        .send_task(|respond_to| CheckpointCmd {
             observer: obs_clone,
             respond_to,
         })
@@ -1108,4 +1108,49 @@ fn panicking_observer_on_admitted_does_not_deadlock_or_hang_shutdown() {
 
     // Reserved permit must have been released on unwind so shutdown drains and finishes promptly.
     assert_eq!(bounded_shutdown(handle).unwrap(), 0);
+}
+
+#[test]
+fn typed_sync_and_async_messages_share_order_outcomes_and_shutdown() {
+    use sole_writer::{TypedWriter, WriteHandler};
+    enum Request {
+        Append(u8),
+        Reject,
+    }
+    struct Log(Vec<u8>);
+    impl WriteHandler<Request> for Log {
+        type Output = usize;
+        type Error = QueueError;
+        fn handle(
+            &mut self,
+            message: Request,
+            _: std::time::SystemTime,
+        ) -> Result<usize, QueueError> {
+            match message {
+                Request::Append(n) => self.0.push(n),
+                Request::Reject => return Err(QueueError::Unavailable),
+            }
+            Ok(self.0.len())
+        }
+    }
+    let observer = Arc::new(TestObserver::default());
+    let writer = TypedWriter::new(
+        Log(vec![]),
+        WriterOptions::new(4).observer(observer.clone()),
+    )
+    .unwrap();
+    let worker = writer.handle();
+    assert_eq!(writer.send(Request::Append(7)), Ok(1));
+    assert_eq!(
+        block_on(worker.send_async(Request::Reject)),
+        Err(QueueError::Unavailable)
+    );
+    assert_eq!(block_on(worker.send_async(Request::Append(2))), Ok(2));
+    assert_eq!(observer.rolled_back.load(Ordering::SeqCst), 1);
+    assert_eq!(observer.committed.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.shutdown().unwrap().0, [7, 2]);
+    assert_eq!(
+        worker.send(Request::Append(9)),
+        Err(QueueError::Unavailable)
+    );
 }

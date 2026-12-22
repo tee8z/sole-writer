@@ -19,7 +19,7 @@ use crate::{WriteOutcome, WriterObserver};
 use super::reply::HoldCancel;
 use super::{
     reply::{reply_channel, ReplyReceiver, ReplySender},
-    writer::Command,
+    writer::QueueTask,
     QueueError,
 };
 
@@ -42,7 +42,7 @@ impl Drop for ActiveGuard {
 
 /// An admitted command waiting in the FIFO queue.
 pub(crate) struct Admitted<T> {
-    pub(crate) command: Box<dyn Command<T>>,
+    pub(crate) command: Box<dyn QueueTask<T>>,
     /// Fired when the writer pops this command and begins executing it.
     pub(crate) started: Option<ReplySender<()>>,
     /// Timestamp recorded at admission so duration telemetry includes queue wait.
@@ -153,7 +153,7 @@ impl<T> Queue<T> {
     /// `command`.
     pub(crate) fn admit(
         self: &Arc<Self>,
-        command: Box<dyn Command<T>>,
+        command: Box<dyn QueueTask<T>>,
         observer: &Arc<dyn WriterObserver>,
         track_started: bool,
     ) -> Result<Option<ReplyReceiver<()>>, QueueError> {
@@ -268,7 +268,11 @@ pub(crate) struct QueuePermit<T> {
 
 impl<T> QueuePermit<T> {
     #[allow(dead_code)]
-    pub(crate) fn send(mut self, command: Box<dyn Command<T>>, observer: &Arc<dyn WriterObserver>) {
+    pub(crate) fn send(
+        mut self,
+        command: Box<dyn QueueTask<T>>,
+        observer: &Arc<dyn WriterObserver>,
+    ) {
         if self.queue.is_none() {
             return;
         }

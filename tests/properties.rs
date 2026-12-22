@@ -229,7 +229,7 @@ proptest! {
 mod durable_properties {
     use super::*;
     use sole_writer::durable::{
-        Commands, Operation, Outcome, Replayed, State, SubmitError, RECEIPTS_TABLE_SQL,
+        MessageCodec, Operation, Outcome, Replayed, State, SubmitError, RECEIPTS_TABLE_SQL,
     };
     use uuid::Uuid;
 
@@ -253,7 +253,7 @@ mod durable_properties {
         }
     }
 
-    impl Commands for AppendCommands {
+    impl MessageCodec for AppendCommands {
         fn queue(&self) -> &'static str {
             "prop"
         }

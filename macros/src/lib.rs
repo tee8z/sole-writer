@@ -218,7 +218,7 @@ fn is_result_constructor_or_control(expr: &Expr) -> bool {
 }
 
 /// Runs an `async fn` (`sqlx`) or synchronous `fn` (`rusqlite`) body inside a single
-/// write on the sole writer without spelling out a `WriteCommand` enum, channel boilerplate,
+/// write on the sole writer without spelling out a `WriteMessage` enum, channel boilerplate,
 /// `transact(...)`, or `Box::pin`.
 ///
 /// # Expansion

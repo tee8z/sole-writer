@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{
-        reply_channel, Command, QueuePermit, ReplySender, ShutdownError, SoleWriter, SpawnError,
+        reply_channel, QueuePermit, QueueTask, ReplySender, ShutdownError, SoleWriter, SpawnError,
         WriteContext, WriterHandle, WriterOptions,
     },
     WriterObserver,
@@ -32,6 +32,9 @@ use super::{
     backoff::Backoff, journal::Journal, Entry, ATTEMPTS, FAILED, READ_RETRIES, READ_RETRY_BASE,
     READ_RETRY_CAP,
 };
+
+mod typed;
+pub use typed::{DurableHandler, DurableWriter, TypedProducer};
 
 pub use super::{DurableError, Outcome, Receipt, State, SubmitError, MAX_PAYLOAD};
 
@@ -135,9 +138,9 @@ pub struct EntryMeta<'a> {
     pub now: SystemTime,
 }
 
-/// Command codec injected at [`open`] so journal replay can decode persisted payloads before
+/// Message codec injected at [`open`] so journal replay can decode persisted payloads before
 /// higher-level domain services exist.
-pub trait DurableCommands: Send + Sync + 'static {
+pub trait DurableCodec: Send + Sync + 'static {
     type Operation: Send + Sync + ?Sized;
 
     /// Persistent queue name used for `<queue>.wal`, `<queue>.lock`, and receipt rows.
@@ -459,7 +462,7 @@ struct ProducerInner<T, C, R> {
 impl<T, C, R> ProducerInner<T, C, R>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     R: ReceiptReader,
 {
     fn fail_closed_on_corrupt(&self) {
@@ -530,7 +533,7 @@ where
 impl<T, C, R> ProducerBackend for ProducerInner<T, C, R>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     R: ReceiptReader,
 {
     fn submit(&self, id: Uuid, payload: Vec<u8>) -> Result<Receipt, SubmitError> {
@@ -733,10 +736,10 @@ struct JournaledCommand<T, C, E> {
     inbox: Arc<Inbox<T>>,
 }
 
-impl<T, C, E> Command<T> for JournaledCommand<T, C, E>
+impl<T, C, E> QueueTask<T> for JournaledCommand<T, C, E>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     E: DurableExecutor<T, C::Operation>,
 {
     fn execute(self: Box<Self>, cx: &mut WriteContext<'_, T>) -> Result<(), BoxError> {
@@ -804,7 +807,7 @@ struct Appender<T, C, E, R> {
 impl<T, C, E, R> Appender<T, C, E, R>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     E: DurableExecutor<T, C::Operation>,
     R: ReceiptReader,
 {
@@ -893,7 +896,7 @@ where
             .map_err(|_| DurableError::msg("durable pending index poisoned"))?
             .insert(id, digest);
         self.pending.push(entry.clone());
-        let cmd: Box<dyn Command<T>> = Box::new(JournaledCommand {
+        let cmd: Box<dyn QueueTask<T>> = Box::new(JournaledCommand {
             entry,
             commands: Arc::clone(&self.commands),
             executor: Arc::clone(&self.executor),
@@ -952,7 +955,7 @@ pub fn open<T, C, E, R, F, Out>(
 ) -> Result<(SoleWriter<T>, Producer, DurableHandle<Out>), DurableOpenError>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     E: DurableExecutor<T, C::Operation>,
     R: ReceiptReader,
     F: FnOnce(T) -> Result<Out, BoxError> + Send + 'static,
@@ -997,10 +1000,10 @@ where
             .collect(),
     ));
 
-    let recovery: Vec<Box<dyn Command<T>>> = pending
+    let recovery: Vec<Box<dyn QueueTask<T>>> = pending
         .iter()
         .cloned()
-        .map(|entry| -> Box<dyn Command<T>> {
+        .map(|entry| -> Box<dyn QueueTask<T>> {
             Box::new(JournaledCommand {
                 entry,
                 commands: Arc::clone(&commands),
@@ -1084,7 +1087,7 @@ pub fn open_simple<T, C, E, R>(
 ) -> Result<(SoleWriter<T>, Producer, DurableHandle<T>), DurableOpenError>
 where
     T: Send + 'static,
-    C: DurableCommands,
+    C: DurableCodec,
     E: DurableExecutor<T, C::Operation>,
     R: ReceiptReader,
 {
@@ -1109,7 +1112,7 @@ mod tests {
     use crate::NoopObserver;
 
     struct DummyCommands;
-    impl DurableCommands for DummyCommands {
+    impl DurableCodec for DummyCommands {
         type Operation = [u8];
         fn queue(&self) -> &'static str {
             "unit"
@@ -1359,7 +1362,7 @@ mod tests {
             executor: Arc::clone(&executor),
             inbox: Arc::clone(&inbox_dead),
         };
-        let _ = writer.send_command_async(move |_tx: ReplySender<()>| cmd);
+        let _ = writer.send_task_async(move |_tx: ReplySender<()>| cmd);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(handle.shutdown());
@@ -1387,7 +1390,7 @@ mod tests {
             executor,
             inbox: Arc::clone(&inbox_graceful),
         };
-        let _ = writer2.send_command_async(move |_tx: ReplySender<()>| cmd2);
+        let _ = writer2.send_task_async(move |_tx: ReplySender<()>| cmd2);
         let (tx2, rx2) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx2.send(handle2.shutdown());

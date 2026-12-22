@@ -20,9 +20,9 @@ use std::{
 use sole_writer::{
     core::{QueueError, ShutdownError, SpawnError, WriteContext, WriterOptions},
     durable::generic::{
-        ensure_rollback_safe, open, open_simple, ApplyError, BoxError, DurableCommands,
-        DurableError, DurableExecutor, DurableHandle, DurableOpenError, EntryMeta, Outcome,
-        Receipt, ReceiptReadError, ReceiptReader, State, SubmitError, MAX_PAYLOAD,
+        ensure_rollback_safe, open, open_simple, ApplyError, BoxError, DurableCodec, DurableError,
+        DurableExecutor, DurableHandle, DurableOpenError, EntryMeta, Outcome, Receipt,
+        ReceiptReadError, ReceiptReader, State, SubmitError, MAX_PAYLOAD,
     },
     WriteOutcome,
 };
@@ -117,7 +117,7 @@ impl KvCommands {
     }
 }
 
-impl DurableCommands for KvCommands {
+impl DurableCodec for KvCommands {
     type Operation = KvOp;
 
     fn queue(&self) -> &'static str {
@@ -1053,4 +1053,183 @@ fn test_support_full_queue_recheck_handles_matching_and_conflicting_receipts() {
 
     drop(_full);
     let _ = bounded_shutdown(handle).unwrap();
+}
+
+#[test]
+fn typed_durable_replays_failed_write_and_preserves_receipt_identity() {
+    use sole_writer::durable::generic::{DurableHandler, DurableWriter};
+
+    struct Store {
+        receipts: Arc<SharedReceipts>,
+        fail: bool,
+        applied: Vec<u8>,
+    }
+    impl DurableHandler for Store {
+        const QUEUE: &'static str = "typed";
+        type Message = u8;
+
+        fn encode(message: &u8) -> Result<Vec<u8>, BoxError> {
+            if *message == 0 {
+                return Err("invalid".into());
+            }
+            Ok(vec![*message])
+        }
+
+        fn decode(bytes: &[u8]) -> Result<u8, BoxError> {
+            match bytes {
+                [message] => Ok(*message),
+                _ => Err("invalid".into()),
+            }
+        }
+
+        fn receipt_reader(&self) -> impl ReceiptReader {
+            let receipts = self.receipts.clone();
+            move |id, queue: &str| receipts.receipt(id, queue)
+        }
+
+        fn apply(&mut self, meta: EntryMeta<'_>, message: &u8) -> Result<(), ApplyError> {
+            if self.fail {
+                return Err(ApplyError::Fatal("simulated failure".into()));
+            }
+            self.applied.push(*message);
+            self.receipts.insert(
+                meta.id,
+                meta.queue,
+                *meta.payload_hash,
+                Receipt {
+                    operation_id: meta.id,
+                    state: State::Succeeded,
+                    error_code: None,
+                },
+            );
+            Ok(())
+        }
+
+        fn reject(&mut self, _: EntryMeta<'_>, _: &'static str) -> Result<(), ApplyError> {
+            panic!("unexpected rejection")
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store.dat");
+    let receipts = Arc::new(SharedReceipts::default());
+    let start = |fail| {
+        DurableWriter::new(
+            &path,
+            Store {
+                receipts: receipts.clone(),
+                fail,
+                applied: vec![],
+            },
+            WriterOptions::new(4),
+        )
+        .unwrap()
+    };
+    let id = Uuid::new_v4();
+    let first = start(true);
+    assert!(matches!(first.submit(id, 0), Err(SubmitError::Invalid)));
+    assert!(first.status(id).unwrap().is_none());
+    first.submit(id, 42).unwrap();
+    assert!(first.shutdown().is_err());
+
+    let second = start(false);
+    let worker = second.handle();
+    assert_eq!(
+        worker.ordinary().write(|s| s.applied.clone()).unwrap(),
+        [42]
+    );
+    assert_eq!(second.status(id).unwrap().unwrap().state, State::Succeeded);
+    assert_eq!(worker.submit(id, 42).unwrap().state, State::Succeeded);
+    assert!(matches!(worker.submit(id, 43), Err(SubmitError::Conflict)));
+    assert_eq!(second.shutdown().unwrap().applied, [42]);
+}
+
+#[test]
+fn typed_retry_keeps_one_active_admission_until_completion() {
+    use sole_writer::{
+        durable::generic::{DurableHandler, DurableWriter},
+        WriterObserver,
+    };
+
+    #[derive(Default)]
+    struct Metrics {
+        active: AtomicUsize,
+        durations: AtomicUsize,
+        outcomes: Mutex<Vec<WriteOutcome>>,
+    }
+    impl WriterObserver for Metrics {
+        fn on_admitted(&self) {
+            self.active.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_active_done(&self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        fn on_duration(&self, _: Duration) {
+            self.durations.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_outcome(&self, outcome: WriteOutcome) {
+            self.outcomes.lock().unwrap().push(outcome);
+        }
+    }
+
+    struct Retrying {
+        attempts: usize,
+        metrics: Arc<Metrics>,
+        receipts: Arc<SharedReceipts>,
+    }
+    impl DurableHandler for Retrying {
+        const QUEUE: &'static str = "retry";
+        type Message = ();
+
+        fn encode(_: &()) -> Result<Vec<u8>, BoxError> {
+            Ok(vec![1])
+        }
+        fn decode(_: &[u8]) -> Result<(), BoxError> {
+            Ok(())
+        }
+        fn receipt_reader(&self) -> impl ReceiptReader {
+            let receipts = self.receipts.clone();
+            move |id, queue: &str| receipts.receipt(id, queue)
+        }
+        fn apply(&mut self, meta: EntryMeta<'_>, _: &()) -> Result<(), ApplyError> {
+            self.attempts += 1;
+            if self.attempts == 1 {
+                return Err(ApplyError::Retryable("try again".into()));
+            }
+            // Inspect from inside the second attempt, before it can commit.
+            assert_eq!(self.metrics.active.load(Ordering::SeqCst), 1);
+            assert_eq!(self.metrics.durations.load(Ordering::SeqCst), 0);
+            self.receipts.insert(
+                meta.id,
+                meta.queue,
+                *meta.payload_hash,
+                Receipt {
+                    operation_id: meta.id,
+                    state: State::Succeeded,
+                    error_code: None,
+                },
+            );
+            Ok(())
+        }
+        fn reject(&mut self, _: EntryMeta<'_>, _: &'static str) -> Result<(), ApplyError> {
+            panic!("unexpected rejection")
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let metrics = Arc::new(Metrics::default());
+    let handler = Retrying {
+        attempts: 0,
+        metrics: metrics.clone(),
+        receipts: Arc::default(),
+    };
+    let writer = DurableWriter::new(
+        dir.path().join("retry.dat"),
+        handler,
+        WriterOptions::new(4).observer(metrics.clone()),
+    )
+    .unwrap();
+    writer.submit(Uuid::new_v4(), ()).unwrap();
+    assert_eq!(writer.shutdown().unwrap().attempts, 2);
+    assert_eq!(metrics.active.load(Ordering::SeqCst), 0);
+    assert_eq!(metrics.durations.load(Ordering::SeqCst), 1);
+    assert_eq!(*metrics.outcomes.lock().unwrap(), [WriteOutcome::Committed]);
 }
