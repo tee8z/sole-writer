@@ -1,5 +1,10 @@
 //! Versioned, bounded binary records. Complete corrupt records fail closed; incomplete tails
 //! were never acknowledged and are truncated before replay. One lock owner appends each queue.
+#![cfg_attr(
+    not(any(feature = "sqlx-sqlite", feature = "rusqlite")),
+    allow(dead_code)
+)]
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -8,21 +13,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Entry, MAX_PAYLOAD};
+use super::{DurableError, Entry, MAX_PAYLOAD};
 
 const MAGIC: &[u8; 8] = b"SOLEWQ01";
 const HEADER: usize = 108;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) struct Journal {
-    #[cfg(test)]
+pub(crate) struct Journal {
+    #[cfg(all(test, feature = "sqlx-sqlite"))]
     directory: PathBuf,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlx-sqlite"))]
     path: PathBuf,
     inner: Arc<Mutex<FileState>>,
 }
@@ -50,26 +54,26 @@ fn options() -> OpenOptions {
     options
 }
 
-fn private(file: &File) -> Result<()> {
+fn private(file: &File) -> Result<(), DurableError> {
     let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
-        "queue file must be private"
-    );
+    if !(metadata.is_file() && metadata.permissions().mode() & 0o077 == 0) {
+        return Err(DurableError::msg("queue file must be private"));
+    }
     Ok(())
 }
 
-fn prepare_directory(database: &Path) -> Result<PathBuf> {
+fn prepare_directory(database: &Path) -> Result<PathBuf, DurableError> {
     let directory = super::queue_directory(database)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&directory)?;
     let metadata = fs::symlink_metadata(&directory)?;
-    ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-        "queue directory must be private and not a symlink"
-    );
+    if !(metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0) {
+        return Err(DurableError::msg(
+            "queue directory must be private and not a symlink",
+        ));
+    }
     let parent = directory
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -79,30 +83,41 @@ fn prepare_directory(database: &Path) -> Result<PathBuf> {
 }
 
 impl Journal {
-    pub(super) fn has_room(&self, payload_bytes: usize) -> Result<bool> {
+    pub(crate) fn has_room(&self, payload_bytes: usize) -> Result<bool, DurableError> {
         let state = self
             .inner
             .lock()
-            .map_err(|_| anyhow!("queue journal lock poisoned"))?;
-        Ok(payload_bytes <= MAX_PAYLOAD && state.length + HEADER + payload_bytes <= MAX_BYTES)
+            .map_err(|_| DurableError::msg("queue journal lock poisoned"))?;
+        Ok(payload_bytes <= MAX_PAYLOAD
+            && state
+                .length
+                .checked_add(HEADER)
+                .and_then(|n| n.checked_add(payload_bytes))
+                .is_some_and(|total| total <= MAX_BYTES))
     }
 
-    pub(super) fn open(database: &Path, queue: &'static str) -> Result<(Self, Vec<Entry>)> {
+    pub(crate) fn open(
+        database: &Path,
+        queue: &'static str,
+    ) -> Result<(Self, Vec<Entry>), DurableError> {
+        if queue.is_empty() || queue.contains(['/', '\\']) || queue.contains("..") {
+            return Err(DurableError::msg("invalid durable queue name"));
+        }
         let directory = prepare_directory(database)?;
         let lock = options()
             .create(true)
             .truncate(false)
             .open(directory.join(format!("{queue}.lock")))?;
         private(&lock)?;
-        lock.try_lock()
-            .context("another writer owns the durable queue")?;
+        lock.try_lock().map_err(|error| {
+            DurableError::with_source("another writer owns the durable queue", error)
+        })?;
         let path = directory.join(format!("{queue}.wal"));
         let mut file = options().create(true).truncate(false).open(&path)?;
         private(&file)?;
-        ensure!(
-            file.metadata()?.len() <= MAX_BYTES as u64,
-            "durable queue exceeds disk limit"
-        );
+        if file.metadata()?.len() > MAX_BYTES as u64 {
+            return Err(DurableError::msg("durable queue exceeds disk limit"));
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let (entries, length) = decode(&bytes)?;
@@ -115,8 +130,14 @@ impl Journal {
         let file = options().append(true).open(&path)?;
         let state = FileState {
             queue,
+            #[cfg(all(test, feature = "sqlx-sqlite"))]
             directory: directory.clone(),
+            #[cfg(not(all(test, feature = "sqlx-sqlite")))]
+            directory,
+            #[cfg(all(test, feature = "sqlx-sqlite"))]
             path: path.clone(),
+            #[cfg(not(all(test, feature = "sqlx-sqlite")))]
+            path,
             _lock: lock,
             file,
             length,
@@ -124,9 +145,9 @@ impl Journal {
         };
         Ok((
             Self {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "sqlx-sqlite"))]
                 directory,
-                #[cfg(test)]
+                #[cfg(all(test, feature = "sqlx-sqlite"))]
                 path,
                 inner: Arc::new(Mutex::new(state)),
             },
@@ -134,51 +155,74 @@ impl Journal {
         ))
     }
 
-    pub(super) async fn append(&mut self, id: Uuid, payload: Vec<u8>) -> Result<Entry> {
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            inner
-                .lock()
-                .map_err(|_| anyhow!("queue journal lock poisoned"))?
-                .append(id, payload)
-        })
-        .await?
+    pub(crate) fn append_sync(
+        &mut self,
+        id: Uuid,
+        payload: Vec<u8>,
+    ) -> Result<Entry, DurableError> {
+        self.inner
+            .lock()
+            .map_err(|_| DurableError::msg("queue journal lock poisoned"))?
+            .append(id, payload)
     }
 
-    pub(super) async fn compact(&mut self, entries: &[Entry]) -> Result<()> {
+    pub(crate) fn compact_sync(&mut self, entries: &[Entry]) -> Result<(), DurableError> {
+        self.inner
+            .lock()
+            .map_err(|_| DurableError::msg("queue journal lock poisoned"))?
+            .compact(entries)
+    }
+
+    #[cfg(feature = "sqlx-sqlite")]
+    pub(super) async fn append(&mut self, id: Uuid, payload: Vec<u8>) -> anyhow::Result<Entry> {
+        let mut journal = Self {
+            #[cfg(test)]
+            directory: self.directory.clone(),
+            #[cfg(test)]
+            path: self.path.clone(),
+            inner: self.inner.clone(),
+        };
+        Ok(tokio::task::spawn_blocking(move || journal.append_sync(id, payload)).await??)
+    }
+
+    #[cfg(feature = "sqlx-sqlite")]
+    pub(super) async fn compact(&mut self, entries: &[Entry]) -> anyhow::Result<()> {
         let entries = entries.to_vec();
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            inner
-                .lock()
-                .map_err(|_| anyhow!("queue journal lock poisoned"))?
-                .compact(&entries)
-        })
-        .await?
+        let mut journal = Self {
+            #[cfg(test)]
+            directory: self.directory.clone(),
+            #[cfg(test)]
+            path: self.path.clone(),
+            inner: self.inner.clone(),
+        };
+        Ok(tokio::task::spawn_blocking(move || journal.compact_sync(&entries)).await??)
     }
 }
 
 impl FileState {
-    fn append(&mut self, id: Uuid, payload: Vec<u8>) -> Result<Entry> {
-        ensure!(payload.len() <= MAX_PAYLOAD, "durable payload too large");
+    fn append(&mut self, id: Uuid, payload: Vec<u8>) -> Result<Entry, DurableError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(DurableError::msg("durable payload too large"));
+        }
         let sequence = self
             .sequence
             .checked_add(1)
-            .context("queue sequence exhausted")?;
+            .ok_or_else(|| DurableError::msg("queue sequence exhausted"))?;
         let entry = Entry {
             id,
             sequence,
             // Assign this inside the append owner's lock, immediately before writing the record.
             written_at_micros: (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1000)
                 .try_into()
-                .context("journal timestamp out of range")?,
+                .map_err(|error| {
+                    DurableError::with_source("journal timestamp out of range", error)
+                })?,
             payload,
         };
         let bytes = encode(&entry);
-        ensure!(
-            self.length + bytes.len() <= MAX_BYTES,
-            "durable queue disk limit reached"
-        );
+        if self.length + bytes.len() > MAX_BYTES {
+            return Err(DurableError::msg("durable queue disk limit reached"));
+        }
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.length += bytes.len();
@@ -186,7 +230,7 @@ impl FileState {
         Ok(entry)
     }
 
-    fn compact(&mut self, entries: &[Entry]) -> Result<()> {
+    fn compact(&mut self, entries: &[Entry]) -> Result<(), DurableError> {
         let path = self.directory.join(format!("{}.next", self.queue));
         let mut file = options().create(true).truncate(true).open(&path)?;
         private(&file)?;
@@ -199,7 +243,9 @@ impl FileState {
         file.sync_all()?;
         fs::rename(&path, &self.path)?;
         File::open(&self.directory)?.sync_all()?;
-        self.file = file;
+        drop(file);
+        // Reopen with `O_APPEND` so subsequent appends remain append-only just like `open()`.
+        self.file = options().append(true).open(&self.path)?;
         self.length = length;
         Ok(())
     }
@@ -219,45 +265,58 @@ fn encode(entry: &Entry) -> Vec<u8> {
     bytes
 }
 
-fn read_header(bytes: &[u8]) -> Result<Option<&[u8]>> {
+fn read_header(bytes: &[u8]) -> Result<Option<&[u8]>, DurableError> {
     if bytes.len() < HEADER {
         return Ok(None);
     }
     if &bytes[..8] != MAGIC {
-        bail!("unsupported queue journal format");
+        return Err(DurableError::msg("unsupported queue journal format"));
     }
     let header = &bytes[..HEADER];
     let checksum_offset = HEADER - 32;
-    ensure!(
-        Sha256::digest(&header[..checksum_offset]).as_slice() == &header[checksum_offset..],
-        "queue header checksum mismatch"
-    );
+    if Sha256::digest(&header[..checksum_offset]).as_slice() != &header[checksum_offset..] {
+        return Err(DurableError::msg("queue header checksum mismatch"));
+    }
     Ok(Some(header))
 }
 
-fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize)> {
+fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize), DurableError> {
     let mut entries = Vec::new();
     let mut offset = 0;
     let mut previous = 0;
     while let Some(header) = read_header(&bytes[offset..])? {
-        let written_at_micros = i64::from_le_bytes(header[68..76].try_into()?);
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(written_at_micros) * 1000)?;
-        let sequence = u64::from_le_bytes(header[8..16].try_into()?);
-        let length = u32::from_le_bytes(header[16..20].try_into()?) as usize;
-        ensure!(
-            length <= MAX_PAYLOAD && sequence > previous,
-            "invalid queue record bounds or order"
+        let written_at_micros = i64::from_le_bytes(
+            header[68..76]
+                .try_into()
+                .map_err(|error| DurableError::with_source("invalid journal header", error))?,
         );
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(written_at_micros) * 1000)
+            .map_err(|error| DurableError::with_source("journal timestamp out of range", error))?;
+        let sequence = u64::from_le_bytes(
+            header[8..16]
+                .try_into()
+                .map_err(|error| DurableError::with_source("invalid journal header", error))?,
+        );
+        let length = u32::from_le_bytes(
+            header[16..20]
+                .try_into()
+                .map_err(|error| DurableError::with_source("invalid journal header", error))?,
+        ) as usize;
+        if length > MAX_PAYLOAD || sequence <= previous {
+            return Err(DurableError::msg("invalid queue record bounds or order"));
+        }
         if bytes.len() - offset - HEADER < length {
             break;
         }
         let payload = &bytes[offset + HEADER..offset + HEADER + length];
-        ensure!(
-            Sha256::digest(payload).as_slice() == &header[36..68],
-            "queue record checksum mismatch"
-        );
-        let id = Uuid::from_slice(&header[20..36])?;
-        ensure!(!id.is_nil(), "invalid queue operation ID");
+        if Sha256::digest(payload).as_slice() != &header[36..68] {
+            return Err(DurableError::msg("queue record checksum mismatch"));
+        }
+        let id = Uuid::from_slice(&header[20..36])
+            .map_err(|error| DurableError::with_source("invalid queue operation ID", error))?;
+        if id.is_nil() {
+            return Err(DurableError::msg("invalid queue operation ID"));
+        }
         entries.push(Entry {
             id,
             sequence,
@@ -273,6 +332,6 @@ fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize)> {
 #[cfg(fuzzing)]
 pub(super) mod fuzzing;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlx-sqlite"))]
 #[path = "../../tests/internal/durable/journal.rs"]
 mod tests;

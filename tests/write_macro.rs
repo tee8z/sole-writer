@@ -1,5 +1,5 @@
 //! Integration tests for `#[sole_writer::write(...)]`.
-#![cfg(feature = "macros")]
+#![cfg(all(feature = "sqlx-sqlite", feature = "macros"))]
 
 use std::sync::Arc;
 use std::time::Duration;

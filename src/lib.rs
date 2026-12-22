@@ -1,49 +1,115 @@
-//! One writer task owns the writable SQLite connection; readers use a read-only pool.
-//! Serial admission avoids competing write transactions and gives each command one
-//! transaction for its state checks, domain changes, and audit evidence.
+//! Zero-dependency sole-writer kernel for Rust with bounded admission, FIFO serialization,
+//! and optional SQLite backends (`sqlx-sqlite` + `tokio`, and `rusqlite`).
 //!
-//! Handlers receive [`Database`]: a read-only pool plus the admission end of the write queue.
-//! Every write is a typed command a domain owns, which implements [`WriteCommand`]; the queue
-//! carries it boxed, so this kernel names no domain. The writer applies the commands one at a
-//! time, in admission order, each inside a transaction that [`transact`] begins, commits or
-//! rolls back. [`Writer`] owns the writer task's shutdown lifecycle.
+//! # Architecture
 //!
-//! Read-only consumers can open [`ReadOnlyDatabase`], which opens SQLite with `read_only(true)`
-//! and `PRAGMA query_only = ON` plus a dedicated readiness connection.
+//! At the center is [`SoleWriter`] (always available under `default-features = false`, pure
+//! `std`, zero external crates): one dedicated OS thread owns a mutable resource `T` and applies
+//! admitted commands one at a time in strict FIFO order behind a bounded queue.
 //!
-//! With the `durable` feature enabled, [`Database::open_durable`] adds a file-backed command
-//! journal with idempotent replay through `write_operation_receipts`.
+//! Use [`core`] directly for any single-writer or `!Sync` resource:
+//! - In-memory state machines, ledgers, or caches with bounded backpressure and graceful drain.
+//! - Append-only files or NDJSON audit logs that flush and `sync_all()` on shutdown.
+//! - Single-writer embedded stores (`redb`, LMDB/`heed`, DuckDB) or thread-affine `!Sync`
+//!   handles (serial ports, single protocol sockets, FFI contexts).
+//! - Any async runtime via the zero-dependency [`SoleWriter::write_async`] future (no Tokio
+//!   required).
+//!
+//! # SQLite backends & feature flags
+//!
+//! - **`default` (`sqlx-sqlite`, `macros`)** — Async SQLite backend (`Database`,
+//!   `ReadOnlyDatabase`, `MutationSender`, `Writer`, `transact`) on `sqlx` + `tokio`, plus the
+//!   `#[sole_writer::write]` attribute macro.
+//! - **`rusqlite` / `rusqlite-bundled`** — Synchronous SQLite backend (`sole_writer::rusqlite`)
+//!   built directly on [`SoleWriter`] with WAL + `synchronous = FULL` + `foreign_keys = ON`,
+//!   a pure-`std` read-only pool, dedicated health connection, reader-draining WAL shutdown, and
+//!   zero-dependency `write_async`. Works with `#[sole_writer::write]` when `macros` is also
+//!   enabled, and with `rusqlite::Database::open_durable` when `durable` is enabled.
+//! - **`macros`** — `#[sole_writer::write(conn, now)]` attribute macro for both async (`sqlx`)
+//!   and sync (`rusqlite`) methods.
+//! - **`durable`** — File-backed `SOLEWQ01` command journal with idempotent replay and receipts.
+//!   Works across all three layers: standalone on any [`SoleWriter<T>`] via `durable::generic`
+//!   (no SQLite/Tokio/sqlx required), with `rusqlite::Database::open_durable`, and with
+//!   `Database::open_durable` on `sqlx-sqlite` (wire-compatible on disk across both SQLite
+//!   backends).
+//! - **`test-support`** — Deterministic write-fault injection seams (`fill_queue`, `hold`,
+//!   `clock().pin(...)`, `fail_commit_after`, `abort_for_test`); enable in `[dev-dependencies]`
+//!   only.
+//!
+//! # Quick example (zero-dependency core)
+//!
+//! ```
+//! use sole_writer::{SoleWriter, WriterOptions};
+//!
+//! let (writer, handle) = SoleWriter::spawn(Vec::<String>::new(), WriterOptions::new(32))?;
+//!
+//! // Cheaply cloneable admission handles serialize writes in FIFO order.
+//! let w2 = writer.clone();
+//! let len1 = writer.write(|log| {
+//!     log.push("first".into());
+//!     log.len()
+//! })?;
+//! let len2 = w2.write(|log| {
+//!     log.push("second".into());
+//!     log.len()
+//! })?;
+//! assert_eq!((len1, len2), (1, 2));
+//!
+//! // Graceful shutdown drains all admitted writes and returns the owned resource.
+//! let log = handle.shutdown()?;
+//! assert_eq!(log, vec!["first", "second"]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
+use std::{path::PathBuf, time::Duration};
+
+#[cfg(feature = "sqlx-sqlite")]
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
+#[cfg(feature = "sqlx-sqlite")]
 use anyhow::{ensure, Result};
+#[cfg(feature = "sqlx-sqlite")]
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Connection, SqliteConnection, SqlitePool,
 };
+#[cfg(feature = "sqlx-sqlite")]
 use tokio::sync::mpsc;
+#[cfg(feature = "sqlx-sqlite")]
 use tokio_util::sync::CancellationToken;
+
+pub mod core;
+#[cfg(feature = "rusqlite")]
+pub mod rusqlite;
 
 #[cfg(feature = "durable")]
 pub mod durable;
+#[cfg(feature = "sqlx-sqlite")]
 mod store;
+#[cfg(feature = "sqlx-sqlite")]
 mod writer;
+
+pub use core::{
+    QueueError, ShutdownError, SoleWriter, SpawnError, WriteContext, WriteFuture, WriterHandle,
+    WriterOptions,
+};
 
 #[cfg(feature = "macros")]
 pub use sole_writer_macros::write;
+#[cfg(feature = "sqlx-sqlite")]
 pub use store::{Applied, WriteCommand};
+#[cfg(feature = "sqlx-sqlite")]
 pub use writer::{transact, Writer, WriterContext};
 
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(all(feature = "sqlx-sqlite", not(any(test, feature = "test-support"))))]
 pub use store::MutationSender;
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(all(feature = "sqlx-sqlite", not(any(test, feature = "test-support"))))]
 use writer::WriterClock;
 
 // The write-fault seams this kernel owns are callers' fault-injection vocabulary:
@@ -53,16 +119,17 @@ use writer::WriterClock;
 // the writer's clock become reachable under the same predicate. Only a dev-dependency enables the
 // feature, which resolver 2 keeps out of `cargo build`, so no release binary carries fault
 // injection.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 pub use store::{FullQueue, MutationSender};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "sqlx-sqlite", any(test, feature = "test-support")))]
 pub use writer::WriterClock;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlx-sqlite"))]
 #[path = "../tests/internal/mod.rs"]
 mod tests;
 
 /// Parse a stored text value into `T`, mapping parse failures to `sqlx::Error::Decode`.
+#[cfg(feature = "sqlx-sqlite")]
 pub fn decode<T: std::str::FromStr>(value: &str) -> Result<T, sqlx::Error>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -74,6 +141,7 @@ where
 
 /// Whether SQLite refused a statement because another connection held a lock it needed:
 /// `SQLITE_BUSY` or `SQLITE_LOCKED`, including their extended codes.
+#[cfg(feature = "sqlx-sqlite")]
 pub fn is_sqlite_busy(error: &sqlx::Error) -> bool {
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;
@@ -86,7 +154,7 @@ pub fn is_sqlite_busy(error: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED))
 }
 
-/// SQLite WAL checkpoint mode for [`Database::checkpoint`] and [`MutationSender::checkpoint`].
+/// SQLite WAL checkpoint mode for SQLite backends' `checkpoint` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointMode {
     /// Checkpoint as many frames as possible without waiting for readers or writers.
@@ -100,6 +168,8 @@ pub enum CheckpointMode {
 }
 
 impl CheckpointMode {
+    #[cfg(any(feature = "sqlx-sqlite", feature = "rusqlite"))]
+    #[allow(dead_code)]
     pub(crate) const fn pragma_sql(self) -> &'static str {
         match self {
             Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
@@ -170,7 +240,7 @@ pub const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(2);
 /// Default size of the read-only pool.
 pub const DEFAULT_READER_MAX_CONNECTIONS: u32 = 4;
 
-/// Configuration for opening a [`Database`].
+/// Configuration for opening a SQLite database.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     pub path: PathBuf,
@@ -216,6 +286,54 @@ impl OpenOptions {
 
 /// Handed to HTTP handlers and domain stores. Cloneable. Reads use the
 /// read-only pool; writes are admitted to the sole writer's queue.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> anyhow::Result<()> {
+/// use std::sync::Arc;
+/// use sole_writer::{Database, NoopObserver, OpenOptions, WriteError};
+/// use tokio_util::sync::CancellationToken;
+///
+/// let (db, writer) = Database::open(
+///     OpenOptions::new("state/app.sqlite3", 64),
+///     async |conn| {
+///         sqlx::query("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+///             .execute(&mut *conn)
+///             .await?;
+///         Ok(())
+///     },
+///     Arc::new(NoopObserver),
+/// )
+/// .await?;
+///
+/// let shutdown = CancellationToken::new();
+/// let writer_task = tokio::spawn(writer.run(shutdown.clone()));
+///
+/// // Writes serialize in FIFO order inside `BEGIN IMMEDIATE` transactions.
+/// db.write::<(), WriteError, _>(|conn, _now| {
+///     Box::pin(async move {
+///         sqlx::query("INSERT INTO items(label) VALUES (?)")
+///             .bind("hull-1")
+///             .execute(&mut *conn)
+///             .await?;
+///         Ok(())
+///     })
+/// })
+/// .await?;
+///
+/// // Reads run concurrently against the enforced read-only pool (`query_only = ON`).
+/// let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+///     .fetch_one(db.readers())
+///     .await?;
+/// assert_eq!(count, 1);
+///
+/// shutdown.cancel();
+/// writer_task.await??;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "sqlx-sqlite")]
 #[derive(Clone)]
 pub struct Database {
     readers: SqlitePool,
@@ -228,6 +346,7 @@ pub struct Database {
 
 /// A strictly read-only SQLite handle (`read_only(true)` and `PRAGMA query_only = ON`), with a
 /// dedicated health connection for readiness probes.
+#[cfg(feature = "sqlx-sqlite")]
 #[derive(Clone)]
 pub struct ReadOnlyDatabase {
     readers: SqlitePool,
@@ -240,6 +359,7 @@ pub struct ReadOnlyDatabase {
 /// The key operational distinction is between [`WriteError::Unavailable`] (nothing ran;
 /// safe to retry) and [`WriteError::OutcomeUnknown`] (the command was admitted and still
 /// runs to completion on the writer, but the caller stopped waiting before a reply arrived).
+#[cfg(feature = "sqlx-sqlite")]
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// Rejected *before* admission because the write queue is full or shutdown has begun.
@@ -269,6 +389,7 @@ pub enum WriteError {
     Invariant(&'static str),
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 async fn open_read_pools(
     path: &Path,
     reader_max_connections: u32,
@@ -293,6 +414,7 @@ async fn open_read_pools(
     Ok((readers, health))
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 impl ReadOnlyDatabase {
     /// Open an existing SQLite database strictly read-only (`read_only(true)` + `query_only=ON`).
     pub async fn open(path: &Path, reader_max_connections: u32) -> Result<Self> {
@@ -338,6 +460,7 @@ impl ReadOnlyDatabase {
     }
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 async fn open_writable_connection(
     options: &OpenOptions,
     migrate: impl AsyncFnOnce(&mut SqliteConnection) -> Result<()>,
@@ -379,6 +502,7 @@ async fn open_writable_connection(
     Ok((connection, readers, health))
 }
 
+#[cfg(feature = "sqlx-sqlite")]
 impl Database {
     /// Open the database at `options.path`, run `migrate` on the writable connection, and start
     /// the sole writer without a durable journal.

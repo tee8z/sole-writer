@@ -2,6 +2,7 @@
 //!
 //! 1. Concurrent linearizability, idempotent key retries, and atomic rollback via `sole_writer::write!`.
 //! 2. Durable journal idempotency, conflict detection, and crash/restart replay (under `durable`).
+#![cfg(feature = "sqlx-sqlite")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -133,7 +134,8 @@ proptest! {
         rt.block_on(async move {
             let tmp = TempDir::new().unwrap();
             let (db, writer) = Database::open(
-                OpenOptions::new(tmp.path().join("prop.db"), 128),
+                OpenOptions::new(tmp.path().join("prop.db"), 128)
+                    .queue_wait(Duration::from_secs(30)),
                 async |conn| {
                     sqlx::query(
                         "CREATE TABLE entries (

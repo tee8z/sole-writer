@@ -5,7 +5,7 @@ use std::io::Write;
 const QUEUE: &str = crate::durable::TEST_QUEUE;
 
 fn open_journal(database: &Path) -> anyhow::Result<(Journal, Vec<Entry>)> {
-    Journal::open(database, QUEUE)
+    Ok(Journal::open(database, QUEUE)?)
 }
 
 /// Record bytes. The codec carries a payload unchanged and never reads its shape.

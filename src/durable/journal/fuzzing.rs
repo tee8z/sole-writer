@@ -1,10 +1,9 @@
 //! Reach the production journal codec without adding unobservable mutation sites to it.
-use anyhow::Result;
 use uuid::Uuid;
 
-use crate::durable::fuzzing::DurableJournalReplay;
+use crate::durable::{fuzzing::DurableJournalReplay, DurableError};
 
-pub fn decode(bytes: &[u8]) -> Result<DurableJournalReplay> {
+pub fn decode(bytes: &[u8]) -> Result<DurableJournalReplay, DurableError> {
     let (entries, consumed) = super::decode(bytes)?;
     Ok(DurableJournalReplay {
         consumed,
