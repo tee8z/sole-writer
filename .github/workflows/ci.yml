@@ -13,7 +13,7 @@ jobs:
         if: github.repository == 'tee8z/sole-writer'
         shell: bash
         run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
